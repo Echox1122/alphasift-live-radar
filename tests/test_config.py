@@ -49,6 +49,18 @@ class TestMarketStatus(unittest.TestCase):
     def test_2027_normal_workday_open(self) -> None:
         self.assertTrue(config.is_trading(datetime(2027, 3, 10, 10, 30)))  # 周三，非假日
 
+    def test_2025_corrected_holidays(self) -> None:
+        # 官方核验：端午调休 6/2(周一)休假；旧表误列 5/6、5/27~29 已修正
+        self.assertFalse(config.is_trading(datetime(2025, 6, 2, 10, 30)))   # 端午调休
+        for wrong in (datetime(2025, 5, 6), datetime(2025, 5, 27), datetime(2025, 5, 29)):
+            with self.subTest(day=wrong.date()):
+                self.assertTrue(config.is_trading(wrong.replace(hour=10, minute=30)))  # 普通工作日
+
+    def test_2026_corrected_holidays(self) -> None:
+        # 官方核验：国庆放到 10/7，10/8(周四)正常开市；5/6(周三)非假期
+        self.assertTrue(config.is_trading(datetime(2026, 10, 8, 10, 30)))
+        self.assertTrue(config.is_trading(datetime(2026, 5, 6, 10, 30)))
+
     def test_normal_trading_day(self) -> None:
         day = datetime(2026, 12, 15, 10, 30)  # 周二，非节假日
         self.assertEqual(config.market_status(day), "盘中")

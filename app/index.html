@@ -13,6 +13,7 @@
     .card{background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);padding:18px;margin-bottom:18px}
     .grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:14px}@media(max-width:1100px){.grid{grid-template-columns:repeat(3,1fr)}}@media(max-width:680px){.grid{grid-template-columns:repeat(2,1fr)}.head{flex-direction:column}.chips{justify-content:flex-start}}
     .kpi-label{color:var(--muted);font-size:13px;margin-bottom:7px}.kpi-value{font-size:20px;font-weight:700}.section-title{margin:0 0 14px;font-size:17px}
+    .kpi-badge{display:none;margin-top:6px;font-size:12px;color:#9a3412;background:#fff7ed;border-radius:6px;padding:3px 7px}.kpi-badge.show{display:inline-block}
     table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:10px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}th:first-child,td:first-child,th:nth-child(2),td:nth-child(2),th:nth-child(3),td:nth-child(3){text-align:left}th{color:var(--muted);background:#fafbff}
     .up{color:var(--up);font-weight:700}.down{color:var(--down);font-weight:700}.muted{color:var(--muted)}.tag{font-size:12px;padding:3px 7px;border-radius:6px;background:#f2f4f7;color:#475467}.tag.high{background:#fee2e2;color:#b91c1c}.tag.mid{background:#fef3c7;color:#92400e}
     button{font:inherit;border:0;border-radius:8px;padding:8px 13px;background:var(--brand);color:#fff;cursor:pointer}button.secondary{background:#eef2ff;color:#3730a3}button.small{padding:5px 9px;font-size:12px}
@@ -34,7 +35,7 @@
 
   <div class="grid">
     <div class="card"><div class="kpi-label">股票池</div><div class="kpi-value" id="universeCount">--</div></div>
-    <div class="card"><div class="kpi-label">本次行情</div><div class="kpi-value" id="quoteCount">--</div></div>
+    <div class="card"><div class="kpi-label">本次行情</div><div class="kpi-value" id="quoteCount">--</div><div class="kpi-badge" id="quoteBadge"></div></div>
     <div class="card"><div class="kpi-label">扫描耗时</div><div class="kpi-value" id="scanSeconds">--</div></div>
     <div class="card"><div class="kpi-label">最近扫描</div><div class="kpi-value" id="lastScan">--</div></div>
     <div class="card"><div class="kpi-label">下次扫描</div><div class="kpi-value" id="nextScan">--</div></div>
@@ -94,6 +95,10 @@
     $("aiChip").textContent="AI："+(d.ai_configured?"已配置":"本地规则");
     $("universeCount").textContent=d.universe_count||0;
     $("quoteCount").textContent=d.quote_count||0;
+    const pf=Number(d.partial_failures||0);
+    const badge=$("quoteBadge");
+    badge.textContent=pf>0?`部分批次失败 ${pf} 组，行情可能不完整`:"";
+    badge.classList.toggle("show",pf>0);
     $("scanSeconds").textContent=(d.scan_seconds??"--")+"s";
     $("lastScan").textContent=d.last_scan||"--";
     $("nextScan").textContent=d.next_scan||"--";
