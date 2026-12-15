@@ -17,5 +17,7 @@
   "min_volume_delta": 1000,
   "alert_cooldown_minutes": 15,
   "top_signals": 30,
-  "ai_explain_top_n": 5
+  "ai_explain_top_n": 5,
+  "holidays": [],
+  "extra_trading_days": []
 }

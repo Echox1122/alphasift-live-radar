@@ -26,15 +26,95 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "alert_cooldown_minutes": 15,
     "top_signals": 30,
     "ai_explain_top_n": 5,
+    "holidays": [],            # 追加休市日 YYYY-MM-DD，内置表之外的
+    "extra_trading_days": [],  # 调休开市日 YYYY-MM-DD，优先级高于 holidays
 }
+
+
+# A 股法定休市日（含节假日，排除周末；周末由 weekday 单独判断）。
+# 内置到 2026 年底；之后可通过 config.json 的 holidays 增量维护，无需改代码。
+# 来源：国务院办公厅节假日安排 / 沪深交易所休市公告。
+_BUILTIN_HOLIDAYS: frozenset[str] = frozenset({
+    # 2025
+    "2025-01-01", "2025-01-28", "2025-01-29", "2025-01-30", "2025-01-31",
+    "2025-02-03", "2025-02-04", "2025-04-04", "2025-05-01", "2025-05-02",
+    "2025-05-05", "2025-05-06", "2025-05-27", "2025-05-28", "2025-05-29",
+    "2025-10-01", "2025-10-02", "2025-10-03", "2025-10-06", "2025-10-07",
+    "2025-10-08",
+    # 2026
+    "2026-01-01", "2026-01-02", "2026-02-16", "2026-02-17", "2026-02-18",
+    "2026-02-19", "2026-02-20", "2026-02-23", "2026-04-06", "2026-05-01",
+    "2026-05-04", "2026-05-05", "2026-05-06", "2026-06-19", "2026-09-25",
+    "2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07",
+    "2026-10-08",
+})
+
+# 调休工作日：本应周末但 A 股开市（A 股周末通常不开市，此集合一般为空，
+# 仅用于兼容极端安排；保留接口便于配置覆盖）。
+_BUILTIN_EXTRA_TRADING_DAYS: frozenset[str] = frozenset()
+
+
+def _holiday_sets() -> tuple[frozenset[str], frozenset[str]]:
+    """合并内置节假日与配置覆盖，返回 (休市日, 额外交易日)。结果带缓存。"""
+    cached = getattr(_holiday_sets, "_cache", None)
+    if cached is not None:
+        return cached
+    holidays = set(_BUILTIN_HOLIDAYS)
+    extra_days = set(_BUILTIN_EXTRA_TRADING_DAYS)
+    try:
+        cfg = load_config()
+        holidays.update(normalize_date_strings(cfg.get("holidays")))
+        extra_days.update(normalize_date_strings(cfg.get("extra_trading_days")))
+    except Exception:
+        pass
+    holidays -= extra_days  # 额外交易日优先级高于节假日
+    result = (frozenset(holidays), frozenset(extra_days))
+    _holiday_sets._cache = result  # type: ignore[attr-defined]
+    return result
+
+
+def invalidate_calendar_cache() -> None:
+    """配置变更后调用，使节假日缓存失效（供 save_config 使用）。"""
+    if hasattr(_holiday_sets, "_cache"):
+        del _holiday_sets._cache  # type: ignore[attr-defined]
+
+
+def normalize_date_strings(value: Any) -> list[str]:
+    """把配置的日期列表规范成 YYYY-MM-DD 字符串。"""
+    if isinstance(value, str):
+        parts = [value]
+    elif isinstance(value, list):
+        parts = [str(item) for item in value]
+    else:
+        return []
+    result: list[str] = []
+    for part in parts:
+        for token in re.split(r"[,，\s;；]+", str(part).strip()):
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", token):
+                result.append(token)
+    return result
+
+
+def is_closed_day(day: datetime | None = None) -> tuple[bool, str]:
+    """判断是否为休市日，返回 (是否休市, 原因)。"""
+    day = day or datetime.now()
+    holidays, extra_days = _holiday_sets()
+    key = day.strftime("%Y-%m-%d")
+    if key in extra_days:
+        return False, ""
+    if key in holidays:
+        return True, "休市（法定节假日）"
+    if day.weekday() >= 5:
+        return True, "休市（周末）"
+    return False, ""
 
 
 def market_status(now: datetime | None = None) -> str:
     now = now or datetime.now()
-    if now.weekday() >= 5:
-        return "休市（周末）"
-    t = now.time()
-    minute = t.hour * 60 + t.minute
+    closed, reason = is_closed_day(now)
+    if closed:
+        return reason
+    minute = now.hour * 60 + now.minute
     if 9 * 60 + 15 <= minute < 9 * 60 + 30:
         return "集合竞价"
     if 9 * 60 + 30 <= minute < 11 * 60 + 30:
@@ -90,7 +170,10 @@ def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
     clean["max_workers"] = max(1, min(4, int(clean.get("max_workers", 2))))
     clean["scan_interval_seconds"] = max(10, int(clean.get("scan_interval_seconds", 60)))
     clean["top_signals"] = max(1, min(200, int(clean.get("top_signals", 30))))
+    clean["holidays"] = normalize_date_strings(clean.get("holidays"))
+    clean["extra_trading_days"] = normalize_date_strings(clean.get("extra_trading_days"))
     CONFIG_PATH.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    invalidate_calendar_cache()
     return clean
 
 
