@@ -16,7 +16,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,7 +29,8 @@ from app import kline  # noqa: E402
 
 def _parse_codes(text: str) -> list[str]:
     out, seen = [], set()
-    for token in text.replace("，", ",").replace(" ", ",").split(","):
+    cleaned = text.replace("，", ",").replace(" ", ",").replace("\r", ",").replace("\n", ",")
+    for token in cleaned.split(","):
         code = token.strip().zfill(6) if token.strip().isdigit() else ""
         if len(code) == 6 and code.isdigit() and code not in seen:
             seen.add(code)
@@ -51,17 +52,25 @@ def pick_codes_from_universe(n: int, exclude_st: bool = True) -> list[str]:
     return [rows[int(i * step)]["code"] for i in range(n)]
 
 
-def plan(codes: list[str], *, min_bars: int = 120, fresh_days: int = 5, force: bool = False) -> tuple[list[str], list[str]]:
-    """断点续传：把已足够新且足够的代码挑出来跳过，返回 (待回填, 已跳过)。"""
+def plan(codes: list[str], *, min_bars: int = 120, fresh_days: int = 5, force: bool = False,
+         days: int = 400, grace_days: int = 14) -> tuple[list[str], list[str]]:
+    """断点续传：本地数据"足够新 + 足够多 + 已经覆盖到 --days 那么久"才跳过。
+
+    只看根数和新鲜度会漏判——原来只有 1 年历史、现在要补 3 年时，根数够、也新鲜，
+    但首根日期明显晚于 today-days，必须重拉（full 模式）。grace_days 给上市较晚的新股留容差。
+    """
     todo: list[str] = []
     skipped: list[str] = []
     today = date.today()
+    earliest_needed = (today - timedelta(days=days) + timedelta(days=grace_days)).isoformat()
     for code in codes:
         rows = kline.load_kline(code) if not force else []
         ok = False
         if rows and len(rows) >= min_bars:
             try:
-                ok = (today - datetime.fromisoformat(rows[-1]["date"]).date()).days <= fresh_days
+                fresh = (today - datetime.fromisoformat(rows[-1]["date"]).date()).days <= fresh_days
+                covered = str(rows[0]["date"]) <= earliest_needed
+                ok = fresh and covered
             except ValueError:
                 ok = False
         (skipped if ok else todo).append(code)
@@ -82,14 +91,15 @@ def backfill(
 ) -> dict[str, Any]:
     """顺序回填，返回汇总 {todo, skipped, ok, failed[], rows, seconds}。"""
     started = time.time()
-    todo, skipped = plan(codes, min_bars=min_bars, fresh_days=fresh_days, force=force)
+    todo, skipped = plan(codes, min_bars=min_bars, fresh_days=fresh_days, force=force, days=days)
     ok, rows_total = 0, 0
     failed: list[dict[str, str]] = []
     say = log or (lambda _msg: None)
     say(f"待回填 {len(todo)} 只，跳过 {len(skipped)} 只（本地已足够新），数据源 {source}，回看 {days} 天")
     for i, code in enumerate(todo, 1):
         try:
-            added = kline.update_kline(code, source=source, lookback_days=days)
+            # 待回填的代码要么本地没数据、要么历史不够长，统一按整段重拉（UPSERT 覆盖已有行）
+            added = kline.update_kline(code, source=source, lookback_days=days, full=True)
         except Exception as exc:  # noqa: BLE001 - 单只失败不能拖垮整批
             failed.append({"code": code, "error": str(exc)})
             say(f"[{i}/{len(todo)}] {code} 失败：{exc}")

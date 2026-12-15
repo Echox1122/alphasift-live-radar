@@ -11,6 +11,8 @@ from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
 
+import pandas as pd
+
 from app import kline
 from tools import score_eval
 
@@ -65,6 +67,65 @@ class TestBuildPanel(unittest.TestCase):
         self.assertTrue(panel.empty)
         self.assertEqual(meta["codes"], 0)
 
+    def test_panel_start_keeps_only_old_codes(self) -> None:
+        old = rows(80, 0.05, start=date(2025, 1, 1))
+        new = rows(80, 0.05, start=date(2025, 6, 1))
+        table = {"600000": old, "000001": new}
+        with mock.patch.object(kline, "load_kline", side_effect=fake_loader(table)):
+            panel, meta = score_eval.build_panel(list(table), min_bars=40, horizons=(1,),
+                                                 panel_start="2025-01-05")
+        self.assertEqual(meta["used_codes"], ["600000"])
+        self.assertEqual(panel["code"].unique().tolist(), ["600000"])
+
+
+class TestSplitPanel(unittest.TestCase):
+    def _panel(self) -> pd.DataFrame:
+        import pandas as pd
+        return pd.DataFrame({
+            "date": ["2024-12-31", "2025-01-02", "2025-06-30", "2025-07-01", "2026-03-02"],
+            "code": ["600000"] * 5,
+            "tech": [50.0, 60.0, 70.0, 80.0, 90.0],
+        })
+
+    def test_none_returns_single_segment(self) -> None:
+        segs = score_eval.split_panel(self._panel(), "none")
+        self.assertEqual(len(segs), 1)
+        self.assertEqual(segs[0][0], "全区间")
+
+    def test_by_year(self) -> None:
+        segs = score_eval.split_panel(self._panel(), "year")
+        self.assertEqual([s[0] for s in segs], ["2024", "2025", "2026"])
+        self.assertEqual([len(s[1]) for s in segs], [1, 3, 1])
+
+    def test_by_half(self) -> None:
+        segs = score_eval.split_panel(self._panel(), "half")
+        self.assertEqual([s[0] for s in segs], ["2024H2", "2025H1", "2025H2", "2026H1"])
+        self.assertEqual([len(s[1]) for s in segs], [1, 2, 1, 1])
+
+    def test_by_regime(self) -> None:
+        dates = pd.bdate_range("2024-01-01", periods=80).strftime("%Y-%m-%d").tolist()
+        px = [10 * (1.02 ** i) if i < 40 else 10 * (1.02 ** 40) * (0.98 ** (i - 40)) for i in range(80)]
+        frame = pd.concat([pd.DataFrame({"date": dates, "code": code, "close": px})
+                           for code in ("600000", "000001", "300001")], ignore_index=True)
+        segs = score_eval.split_panel(frame, "regime", regime_window=10)
+        self.assertEqual([s[0] for s in segs], ["上行", "下行"])
+        up, down = segs[0][1], segs[1][1]
+        cutoff = dates[40]
+        self.assertTrue((up["date"] < dates[45]).all())    # 见顶后数日内才跌破均线
+        self.assertTrue((down["date"] > cutoff).all())
+        self.assertLess(len(up) + len(down), len(frame))   # 均线暖机期被剔除
+        self.assertNotIn("_regime", up.columns)
+        # 暖机期（前 10 天）不会出现在任何一段里
+        self.assertFalse(any(d in set(up["date"]) | set(down["date"]) for d in dates[:9]))
+
+    def test_empty_panel(self) -> None:
+        segs = score_eval.split_panel(pd.DataFrame(), "year")
+        self.assertEqual(len(segs), 1)
+
+    def test_unknown_mode(self) -> None:
+        with self.assertRaises(ValueError):
+            score_eval.split_panel(self._panel(), "quarter")
+
 
 class TestRunAndReport(unittest.TestCase):
     def _panel(self):
@@ -114,6 +175,71 @@ class TestRunAndReport(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             code = score_eval.main(["--codes", "600519", "--min-bars", "40"])
         self.assertEqual(code, 1)
+
+    def test_main_split_year_writes_periods(self) -> None:
+        table = {f"{600000 + i:06d}": rows(220, 0.02 * (i + 1), start=date(2025, 6, 1)) for i in range(6)}
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(kline, "load_kline", side_effect=fake_loader(table)):
+            with contextlib.redirect_stdout(buf):
+                code = score_eval.main(["--codes", ",".join(table), "--min-bars", "40",
+                                        "--horizons", "1", "--min-codes", "3",
+                                        "--split", "year", "--out", tmp])
+            self.assertEqual(code, 0)
+            payload = json.loads(next(Path(tmp).glob("score_eval_*.json")).read_text(encoding="utf-8"))
+        text = buf.getvalue()
+        self.assertIn("区间 2025", text)
+        self.assertIn("区间 2026", text)
+        self.assertEqual(payload["params"]["split"], "year")
+        self.assertEqual(payload["params"]["regime_window"], 60)
+        self.assertIsNone(payload["result"])                   # 分段模式不写整段 result
+        self.assertIn("2026", payload["periods"])
+        self.assertIn("tech|h1", payload["periods"]["2026"]["result"]["tables"])
+        self.assertIn("分段汇总", text)
+        self.assertEqual([s["label"] for s in payload["summary"]], ["2025", "2026"])
+        self.assertIn("composite_ic_h1", payload["summary"][0])
+        self.assertIn("mono", payload["summary"][0])
+
+    def test_summarize_spread_and_mono(self) -> None:
+        table = [{"level": "强", "n": 10, "mean": 0.4, "median": 0.1, "win_rate": 50.0},
+                 {"level": "偏强", "n": 10, "mean": 0.1, "median": 0.1, "win_rate": 50.0},
+                 {"level": "中性", "n": 10, "mean": 0.2, "median": 0.1, "win_rate": 50.0},
+                 {"level": "偏弱", "n": 10, "mean": 0.0, "median": 0.1, "win_rate": 50.0},
+                 {"level": "弱", "n": 10, "mean": -0.2, "median": 0.1, "win_rate": 50.0}]
+        periods = {"2025": {
+            "meta": {"rows": 50, "start": "2025-01-02", "end": "2025-06-30"},
+            "result": {"tables": {"composite|h5": table},
+                       "ic": [{"col": "composite", "horizon": 5, "ic": -0.05},
+                              {"col": "tech", "horizon": 5, "ic": -0.03}]},
+        }}
+        out = score_eval.summarize(periods, (5,))
+        self.assertEqual(len(out), 1)
+        row = out[0]
+        self.assertEqual(row["label"], "2025")
+        self.assertAlmostEqual(row["spread"], 0.6)          # 强 0.4 - 弱 -0.2
+        self.assertEqual(row["mono"], "非单调")
+        self.assertAlmostEqual(row["composite_ic_h5"], -0.05)
+        self.assertAlmostEqual(row["tech_ic_h5"], -0.03)
+        self.assertNotIn("tech_ic_h1", row)                  # 未检验的周期不生成列
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            score_eval.print_summary(out, (5,))
+        self.assertIn("强-弱 h5", buf.getvalue())
+        self.assertIn("2025", buf.getvalue())
+        self.assertEqual(score_eval.print_summary([], (5,)), None)   # 空输入不报错也不打印
+
+    def test_main_panel_start_recorded(self) -> None:
+        table = {"600000": rows(80, 0.05, start=date(2025, 1, 1)),
+                 "000001": rows(80, 0.05, start=date(2025, 6, 1))}
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(kline, "load_kline", side_effect=fake_loader(table)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            code = score_eval.main(["--codes", "600000,000001", "--min-bars", "40", "--horizons", "1",
+                                    "--min-codes", "2", "--panel-start", "2025-01-05", "--out", tmp])
+            payload = json.loads(next(Path(tmp).glob("score_eval_*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["params"]["codes"], 1)
+        self.assertEqual(payload["params"]["panel_start"], "2025-01-05")
 
 
 if __name__ == "__main__":

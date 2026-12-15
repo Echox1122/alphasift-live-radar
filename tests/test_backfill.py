@@ -25,6 +25,8 @@ class TestParseCodes(unittest.TestCase):
     def test_parse(self) -> None:
         self.assertEqual(backfill._parse_codes("600519, 1，000001"), ["600519", "000001"])
         self.assertEqual(backfill._parse_codes("abc,123,600519,600519"), ["000123", "600519"])
+        # --codes-file 常见的每行一个代码（含 CRLF）也要能解析
+        self.assertEqual(backfill._parse_codes("600519\r\n000001\n\n300750\n"), ["600519", "000001", "300750"])
 
 
 class TestPickCodes(unittest.TestCase):
@@ -55,9 +57,17 @@ class TestPlan(unittest.TestCase):
             return local[code]
 
         with mock.patch.object(kline, "load_kline", side_effect=fake_load):
-            todo, skipped = backfill.plan(["600519", "000001", "300750"], min_bars=120, fresh_days=5)
+            todo, skipped = backfill.plan(["600519", "000001", "300750"], min_bars=120, fresh_days=5, days=150)
         self.assertEqual(skipped, ["600519"])
         self.assertEqual(todo, ["000001", "300750"])
+
+    def test_short_history_is_not_skipped(self) -> None:
+        """本地只有 150 天、现在要 400 天：根数够也新鲜，但历史不够长，必须重拉。"""
+        local = {"600519": rows_back(150)}
+        with mock.patch.object(kline, "load_kline", side_effect=lambda code, limit=None: local[code]):
+            todo, skipped = backfill.plan(["600519"], min_bars=120, fresh_days=5, days=400)
+        self.assertEqual(todo, ["600519"])
+        self.assertEqual(skipped, [])
 
     def test_stale_rows_are_not_skipped(self) -> None:
         old = rows_back(150, end=date.today() - timedelta(days=30))
@@ -68,7 +78,7 @@ class TestPlan(unittest.TestCase):
 
     def test_force_ignores_cache(self) -> None:
         with mock.patch.object(kline, "load_kline", return_value=rows_back(150)) as loader:
-            todo, skipped = backfill.plan(["600519"], force=True)
+            todo, skipped = backfill.plan(["600519"], force=True, days=150)
         self.assertEqual(todo, ["600519"])
         self.assertEqual(skipped, [])
         loader.assert_not_called()
@@ -79,7 +89,7 @@ class TestBackfill(unittest.TestCase):
         sleeps: list[float] = []
         added = {"600519": 5, "000001": 0, "300750": 3}
 
-        def fake_update(code, source="auto", lookback_days=400):
+        def fake_update(code, source="auto", lookback_days=400, full=False):
             return added[code]
 
         with mock.patch.object(backfill, "plan", return_value=(["600519", "000001", "300750"], [])), \
@@ -100,7 +110,7 @@ class TestBackfill(unittest.TestCase):
         self.assertEqual(res["failed"], [])
 
     def test_exception_isolated(self) -> None:
-        def fake_update(code, source="auto", lookback_days=400):
+        def fake_update(code, source="auto", lookback_days=400, full=False):
             if code == "000001":
                 raise RuntimeError("boom")
             return 2
@@ -119,14 +129,14 @@ class TestBackfill(unittest.TestCase):
             data = local[code]
             return data[-limit:] if limit else data
 
-        def fake_update(code, source="auto", lookback_days=400):
+        def fake_update(code, source="auto", lookback_days=400, full=False):
             local[code] = rows_back(150)
             return 150
 
         with mock.patch.object(kline, "load_kline", side_effect=fake_load), \
              mock.patch.object(kline, "update_kline", side_effect=fake_update):
-            first = backfill.backfill(["600519", "000001"], interval=0)
-            second = backfill.backfill(["600519", "000001"], interval=0)
+            first = backfill.backfill(["600519", "000001"], interval=0, days=150)
+            second = backfill.backfill(["600519", "000001"], interval=0, days=150)
         self.assertEqual((first["todo"], first["ok"]), (2, 2))
         self.assertEqual((second["todo"], second["skipped"], second["ok"]), (0, 2, 0))
 

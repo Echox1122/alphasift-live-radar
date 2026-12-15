@@ -116,6 +116,27 @@ class TestKlineCache(unittest.TestCase):
         self.assertEqual(n, 2)
         self.assertEqual(kline.latest_date("600519"), "2026-12-02")
 
+    def test_update_kline_full_ignores_local_last_date(self) -> None:
+        """full=True 要按 lookback_days 整段重拉（补更早的年份），默认增量仍从最后一根次日开始。"""
+        base = date.today() - timedelta(days=10)
+        rows = [mkrow((base + timedelta(days=i)).isoformat(), 10, 11, 9, 10.5) for i in range(5)]
+        kline.save_kline(rows)
+        calls: list[tuple[str, str]] = []
+
+        def fake_ak(code, start, end):
+            calls.append((start, end))
+            return [mkrow((date.today() - timedelta(days=1)).isoformat(), 10, 11, 9, 10.9)]
+
+        with mock.patch.object(kline, "fetch_akshare", side_effect=fake_ak):
+            n = kline.update_kline("600519", source="akshare", lookback_days=400, full=True)
+        self.assertEqual(n, 1)
+        self.assertLessEqual(calls[0][0], (date.today() - timedelta(days=390)).isoformat())
+
+        calls.clear()
+        with mock.patch.object(kline, "fetch_akshare", side_effect=fake_ak):
+            kline.update_kline("600519", source="akshare", lookback_days=400)
+        self.assertEqual(calls[0][0], date.today().isoformat())  # 最后一根是昨天，增量从今天开始
+
 
 class TestAkshareCompat(unittest.TestCase):
     def test_prefers_new_hist_em_api(self) -> None:
@@ -195,6 +216,15 @@ class _FakeBaostock:
                               error_code=self.error_code)
 
 
+class TestMarketPrefix(unittest.TestCase):
+    def test_prefixes(self) -> None:
+        from app.universe import market_prefix
+        cases = {"600519": "sh", "900901": "sh", "000001": "sz", "300750": "sz",
+                 "430047": "bj", "830799": "bj", "920006": "bj"}
+        for code, want in cases.items():
+            self.assertEqual(market_prefix(code), want, code)
+
+
 class TestBaostockSession(unittest.TestCase):
     def setUp(self) -> None:
         kline._BS_STATE["logged_in"] = False
@@ -244,6 +274,21 @@ class TestBaostockSession(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"baostock": fake}):
             with self.assertRaises(RuntimeError):
                 kline.fetch_baostock("600519", "2026-11-01", "2026-12-15")
+
+    def test_bse_920_and_b_shares_prefix(self) -> None:
+        import sys
+        seen: list[str] = []
+
+        class Recorder(_FakeBaostock):
+            def query_history_k_data_plus(self, *a, **k):
+                seen.append(a[0])
+                return super().query_history_k_data_plus(*a, **k)
+
+        fake = Recorder()
+        with mock.patch.dict(sys.modules, {"baostock": fake}):
+            for code in ("920006", "430047", "900901", "600519", "000001"):
+                kline.fetch_baostock(code, "2026-11-01", "2026-12-15")
+        self.assertEqual(seen, ["bj.920006", "bj.430047", "sh.900901", "sh.600519", "sz.000001"])
 
     def test_close_baostock_logs_out_once(self) -> None:
         import sys

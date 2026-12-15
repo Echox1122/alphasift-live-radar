@@ -179,9 +179,17 @@ python tools/backfill.py --universe 100 --days 420 --interval 0.2
 
 # 2) 用本地日线做分层检验，输出终端表格 + data/eval/score_eval_<时间>.json
 python tools/score_eval.py --min-bars 60 --horizons 1,3,5 --min-codes 10
+
+# 3) 扩样本后按年分段复检（固定标的池：只留首根日线早于 2024-01-01 的股票，保证各年横截面一致）
+python tools/score_eval.py --min-bars 60 --horizons 1,3,5 --min-codes 10 --split year --panel-start 2024-01-01
+
+# 4) 按市场状态分段（等权市场指数在 60 日均线上方=上行，下方=下行；均线成形前的暖机期不纳入）
+python tools/score_eval.py --min-bars 60 --horizons 1,3,5 --min-codes 10 --split regime --regime-window 60 --panel-start 2024-01-01
 ```
 
-`tools/backfill.py`：`--universe N` 从本地股票池等距抽样（自动剔除 ST/退市，确定性可复现）；`--codes` / `--codes-file` 指定代码；本地已有 ≥ `--min-bars` 根且最后一根在 `--fresh-days` 天内默认跳过（`--force` 全量重拉）；单只失败不影响整批，结束打印成功/跳过/失败/新增行数。
+`tools/backfill.py`：`--universe N` 从本地股票池等距抽样（自动剔除 ST/退市，确定性可复现）；`--codes` / `--codes-file` 指定代码；本地"足够新（`--fresh-days`）+ 根数够（`--min-bars`）+ **已覆盖到 `--days` 那么久**"三者都满足才跳过，否则整段重拉（`full` 模式 UPSERT，能把历史从 1 年补到 3 年）；单只失败不影响整批，结束打印成功/跳过/失败/新增行数。代码前缀按市场映射（`6/9` 沪、`0/3` 深、`4/8/92` 北交所）；baostock 不提供北交所数据，`920xxx` 会明确失败跳过，可改用别的数据源补。
+
+`tools/score_eval.py` 支持 `--split none|year|half|regime`（按自然年/半年/市场状态分段，各段独立出分档表与 IC；`regime` 用面板内等权收益累乘出市场指数，相对 `--regime-window` 日均线判上行/下行）、`--panel-start YYYY-MM-DD`（固定标的池，避免某年只有新股或只有老股），分段模式下 `result` 为空、各段结果写在 JSON 的 `periods` 里，并在末尾打印一张**分段汇总对照表**（各区间综合分/技术面分 IC、强-弱分档差、单调性，同时写入 JSON 的 `summary`），用来横向看"负 IC 是否稳定、是否只在特定阶段出现"。
 
 `tools/score_eval.py` 做两类统计：
 
@@ -195,7 +203,7 @@ python tools/score_eval.py --min-bars 60 --horizons 1,3,5 --min-codes 10
 - 未计交易成本、涨跌停无法成交、流动性冲击，未做样本外切分与多重检验校正，**不能当作策略回测结论**；
 - 只输出统计描述，不构成任何买卖建议。
 
-首轮检验结果（101 只 × 约 14 个月，2025-10 ~ 2026-12）：**未见正向区分度，Rank IC 约 -0.02 ~ -0.06（弱反向）**，分档均值差异在 ±0.2% 量级且非单调；样本小、单区间、未计成本，不能据此反向调参。完整表格、解读与局限见 [`docs/score_check_report.md`](docs/score_check_report.md)。
+检验结论（第二轮·扩样本：371 只 × 3 年，2023-11 ~ 2026-12，278,250 行）：**负 IC 跨年度、跨市场状态稳定存在，且持有期越长越明显**——综合分 IC 从 1 日 -0.050 递减到 20 日 -0.083（5 日 -0.065）、技术面分 5 日 -0.042；2023/2024/2025/2026 四个年度段全部为负（2025 最弱，技术面 5 日仅 -0.025）；按等权市场指数 60 日均线切分，负 IC 主要集中在下行段（技术面 5 日 -0.089，强档 5 日均值 -1.75% vs 中性 +1.17%），上行段技术面几乎为 0；分档均值仍非单调、极差小（5 日 ±0.5% 量级），未计成本，**不能据此反向调参或下注**，建议定位为"状态描述与风险提示"。首轮（101 只 × 14 个月）结论同向（综合分 5 日 -0.061）。完整表格、解读与局限见 [`docs/score_check_report.md`](docs/score_check_report.md)。
 
 ## 安装依赖
 

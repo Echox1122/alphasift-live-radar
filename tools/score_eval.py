@@ -65,13 +65,20 @@ def build_panel(
     min_bars: int = 60,
     start: str = "",
     horizons: tuple[int, ...] = (1, 3, 5),
+    panel_start: str = "",
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """把多只股票的打分表拼成一张面板。返回 (panel, meta)。"""
+    """把多只股票的打分表拼成一张面板。返回 (panel, meta)。
+
+    panel_start：固定标的池——只保留"首根日线不晚于该日期"的股票，
+    保证分段检验时各区间横截面一致（避免某年只有新股/只有老股）。
+    """
     frames: list[pd.DataFrame] = []
     used: list[str] = []
     for code in codes:
         rows = kline.load_kline(code)
         if len(rows) < min_bars:
+            continue
+        if panel_start and str(rows[0]["date"]) > panel_start:
             continue
         df = score_history.score_series(rows)
         df["code"] = code
@@ -107,13 +114,109 @@ def run(panel: pd.DataFrame, horizons: tuple[int, ...], min_codes: int) -> dict[
     return {"tables": tables, "ic": ics}
 
 
-def print_report(result: dict[str, Any], meta: dict[str, Any], panel: pd.DataFrame, horizons: tuple[int, ...]) -> None:
+def _regime_series(panel: pd.DataFrame, window: int = 60) -> pd.Series:
+    """按"市场状态"给日期打标签：等权市场指数在 window 日均线上方记 上行，下方记 下行。
+
+    等权指数用面板内全部股票当日收益的均值累乘（不依赖外部指数）；均线未成形的前
+    window 个交易日不标注（返回 None），避免刚开头几十天被误判。
+    """
+    data = panel[["date", "code", "close"]].copy()
+    data["close"] = pd.to_numeric(data["close"], errors="coerce")
+    data = data.sort_values(["code", "date"])
+    data["ret"] = data.groupby("code")["close"].pct_change()
+    daily = data.groupby("date")["ret"].mean().reindex(sorted(panel["date"].unique())).fillna(0.0)
+    index = (1.0 + daily).cumprod()
+    ma = index.rolling(int(window), min_periods=int(window)).mean()
+    labels = pd.Series([None] * len(index), index=index.index, dtype=object)
+    labels[ma.notna() & (index >= ma)] = "上行"
+    labels[ma.notna() & (index < ma)] = "下行"
+    return labels
+
+
+def split_panel(panel: pd.DataFrame, mode: str = "none", regime_window: int = 60) -> list[tuple[str, pd.DataFrame]]:
+    """按区间切面板：none=整段，year=自然年，half=半年（YYYYH1/YYYYH2），regime=市场状态（上行/下行）。"""
+    if panel.empty or mode == "none":
+        return [("全区间", panel)]
+    if mode == "year":
+        keys = panel["date"].astype(str).str.slice(0, 4)
+    elif mode == "half":
+        year = panel["date"].astype(str).str.slice(0, 4)
+        month = panel["date"].astype(str).str.slice(5, 7).astype(int)
+        keys = year + "H" + month.map(lambda m: "1" if m <= 6 else "2")
+    elif mode == "regime":
+        labels = _regime_series(panel, window=regime_window)
+        keyed = panel.assign(_regime=panel["date"].map(labels)).dropna(subset=["_regime"])
+        out: list[tuple[str, pd.DataFrame]] = []
+        for name in ("上行", "下行"):
+            sub = keyed[keyed["_regime"] == name].drop(columns=["_regime"]).reset_index(drop=True)
+            if len(sub):
+                out.append((name, sub))
+        return out
+    else:
+        raise ValueError(f"unknown split mode: {mode}")
+    out: list[tuple[str, pd.DataFrame]] = []
+    for key in sorted(keys.unique()):
+        sub = panel[keys == key].reset_index(drop=True)
+        out.append((str(key), sub))
+    return out
+
+
+def summarize(periods: dict[str, Any], horizons: tuple[int, ...] = (1, 3, 5)) -> list[dict[str, Any]]:
+    """把分段结果压成一张对照表：各区间 IC + 综合分最高档与最低档的均值差（强-弱）。
+
+    便于横向比较"负 IC 是否稳定、是否只在某一年/半年出现"，也写进 JSON 方便留档。
+    """
+    hmax = max(horizons)
+    out: list[dict[str, Any]] = []
+    for label in sorted(periods.keys()):
+        period = periods[label]
+        res, meta = period["result"], period["meta"]
+        item: dict[str, Any] = {"label": label, "rows": meta.get("rows"),
+                                "start": meta.get("start"), "end": meta.get("end")}
+        for col in ("composite", "tech"):
+            for h in horizons:
+                hit = next((x for x in res["ic"] if x.get("col") == col and x.get("horizon") == h), None)
+                item[f"{col}_ic_h{h}"] = None if not hit else hit.get("ic")
+        table = res["tables"].get(f"composite|h{hmax}") or []
+        by_level = {r["level"]: r for r in table}
+        strong, weak = by_level.get("强"), by_level.get("弱")
+        item["spread"] = round(strong["mean"] - weak["mean"], 3) if strong and weak else None
+        item["mono"] = score_check.monotonicity(table)
+        out.append(item)
+    return out
+
+
+def print_summary(summary: list[dict[str, Any]], horizons: tuple[int, ...] = (1, 3, 5)) -> None:
+    """打印分段对照表（横向看稳定性）。"""
+    if not summary:
+        return
+    hmax = max(horizons)
+    headers = ["区间", "样本行数"]
+    headers += [f"综合IC h{h}" for h in horizons]
+    headers += [f"技术IC h{h}" for h in horizons]
+    headers += [f"强-弱 h{hmax}", "单调性"]
+    rows = []
+    for s in summary:
+        row: list[Any] = [s["label"], s["rows"]]
+        row += [s.get(f"composite_ic_h{h}") for h in horizons]
+        row += [s.get(f"tech_ic_h{h}") for h in horizons]
+        row += [s.get("spread"), s.get("mono")]
+        rows.append(row)
+    print("\n=== 分段汇总（各区间独立计算，逐日横截面 Rank IC）===")
+    print(fmt_table(headers, rows))
+    print(f"注：IC 单位为相关系数（负值=高分档后续收益偏低）；强-弱为综合分最高档与最低档未来 {hmax} 日均值之差（%）。")
+
+
+def print_report(result: dict[str, Any], meta: dict[str, Any], panel: pd.DataFrame,
+                 horizons: tuple[int, ...], compact: bool = False) -> None:
+    """compact=True 用于分段模式：每个区间只打综合分分档表 + IC 全表，避免刷屏。"""
     print(f"样本：{meta['codes']} 只股票，{meta['rows']} 行（{meta['start']} ~ {meta['end']}）")
     valid = {c: int(panel[c].notna().sum()) for c in SCORE_COLS if c in panel.columns}
     print("有效打分行数：" + "，".join(f"{k}={v}" for k, v in valid.items()))
 
     names = {"tech": "技术面分", "composite": "综合分(代理异动)", "proxy_alert": "日线代理异动分"}
-    for col in SCORE_COLS:
+    table_cols = ["composite"] if compact else SCORE_COLS
+    for col in table_cols:
         for h in horizons:
             table = result["tables"].get(f"{col}|h{h}") or []
             print(f"\n=== {names.get(col, col)} 分档 vs 未来 {h} 日收益（%） === 单调性：{score_check.monotonicity(table)}")
@@ -135,7 +238,8 @@ def print_report(result: dict[str, Any], meta: dict[str, Any], panel: pd.DataFra
     else:
         print("（有效天数不足，无法计算 IC；可增大样本或降低 --min-codes）")
 
-    print("\n" + LIMITS)
+    if not compact:
+        print("\n" + LIMITS)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -147,6 +251,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--horizons", default="1,3,5", help="前向收益周期，逗号分隔（默认 1,3,5）")
     parser.add_argument("--min-codes", type=int, default=10, help="某日至少多少只才计算当日 IC（默认 10）")
     parser.add_argument("--out", default=str(DATA_DIR / "eval"), help="JSON 结果目录")
+    parser.add_argument("--split", default="none", choices=["none", "year", "half", "regime"],
+                        help="分段检验：year=按自然年，half=按半年，regime=按市场状态（等权指数在均线上下，默认 none=整段）")
+    parser.add_argument("--regime-window", type=int, default=60,
+                        help="--split regime 时判断上行/下行的均线天数（默认 60）")
+    parser.add_argument("--panel-start", default="",
+                        help="固定标的池：只保留首根日线不晚于该日期的股票，保证各区间横截面一致")
     args = parser.parse_args(argv)
 
     horizons = tuple(int(x) for x in args.horizons.replace("，", ",").split(",") if x.strip())
@@ -160,12 +270,31 @@ def main(argv: list[str] | None = None) -> int:
         print("本地没有满足条件的日线数据，请先跑：python tools/backfill.py --universe 100")
         return 1
 
-    panel, meta = build_panel(codes, min_bars=args.min_bars, start=args.start, horizons=horizons)
+    panel, meta = build_panel(codes, min_bars=args.min_bars, start=args.start, horizons=horizons,
+                              panel_start=args.panel_start)
     if panel.empty:
-        print("没有可用样本（检查 --min-bars / --start）。")
+        print("没有可用样本（检查 --min-bars / --start / --panel-start）。")
         return 1
-    result = run(panel, horizons, args.min_codes)
-    print_report(result, meta, panel, horizons)
+
+    result: dict[str, Any] | None = None
+    periods: dict[str, Any] = {}
+    summary: list[dict[str, Any]] = []
+    if args.split == "none":
+        result = run(panel, horizons, args.min_codes)
+        print_report(result, meta, panel, horizons)
+    else:
+        for label, sub in split_panel(panel, args.split, regime_window=args.regime_window):
+            sub_meta = dict(meta)
+            sub_meta["rows"] = int(len(sub))
+            sub_meta["start"] = str(sub["date"].min()) if len(sub) else None
+            sub_meta["end"] = str(sub["date"].max()) if len(sub) else None
+            print("\n" + "=" * 24 + f" 区间 {label}（{sub_meta['start']} ~ {sub_meta['end']}）" + "=" * 24)
+            sub_res = run(sub, horizons, args.min_codes)
+            print_report(sub_res, sub_meta, sub, horizons, compact=True)
+            periods[label] = {"meta": {k: v for k, v in sub_meta.items() if k != "used_codes"}, "result": sub_res}
+        summary = summarize(periods, horizons)
+        print_summary(summary, horizons)
+        print("\n" + LIMITS)
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -174,9 +303,13 @@ def main(argv: list[str] | None = None) -> int:
     payload = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "params": {"min_bars": args.min_bars, "start": args.start, "horizons": list(horizons),
-                   "min_codes": args.min_codes, "codes": meta["codes"]},
+                   "min_codes": args.min_codes, "codes": meta["codes"],
+                   "split": args.split, "panel_start": args.panel_start,
+                   "regime_window": args.regime_window},
         "meta": {k: v for k, v in meta.items() if k != "used_codes"},
         "result": result,
+        "periods": periods,
+        "summary": summary,
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\n结果已保存：{path}")

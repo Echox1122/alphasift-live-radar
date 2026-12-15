@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import DATA_DIR
+from .universe import market_prefix
 
 DB_PATH = DATA_DIR / "radar.db"
 KLINE_COLUMNS = ["code", "date", "open", "high", "low", "close", "volume", "amount"]
@@ -132,7 +133,7 @@ def fetch_baostock(code: str, start: str, end: str) -> list[dict[str, Any]]:
         import baostock as bs  # type: ignore
     except ImportError as exc:
         raise RuntimeError("未安装 baostock（可选）：pip install baostock") from exc
-    prefix = "sh" if code.startswith(("6", "9")) else ("sz" if code.startswith(("0", "3")) else "bj")
+    prefix = market_prefix(code)
     with _BS_LOCK:
         for attempt in (0, 1):
             if not _BS_STATE["logged_in"]:
@@ -219,10 +220,14 @@ def latest_date(code: str) -> str | None:
     return row["d"] if row and row["d"] else None
 
 
-def update_kline(code: str, source: str = "auto", lookback_days: int = 400) -> int:
-    """增量更新单只股票日线，返回新增/更新条数。联网失败返回 0 并告警。"""
+def update_kline(code: str, source: str = "auto", lookback_days: int = 400, full: bool = False) -> int:
+    """增量更新单只股票日线，返回新增/更新条数。联网失败返回 0 并告警。
+
+    full=True 时忽略本地最后日期，直接按 lookback_days 整段重拉（会被 UPSERT 覆盖），
+    用于"把历史补长"——增量模式只能往后补，补不了更早的年份。
+    """
     init_kline_table()
-    last = latest_date(code)
+    last = None if full else latest_date(code)
     today = date.today()
     if last:
         try:

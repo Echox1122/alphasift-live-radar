@@ -111,6 +111,9 @@ def get_universe(force: bool = False) -> list[dict[str, Any]]:
 
 
 def market_prefix(code: str) -> str:
+    """6 位代码 → 市场前缀（sh/sz/bj）。北交所除 4/8 开头外，还有 920 新代码段。"""
+    if code.startswith("92"):
+        return "bj"
     if code.startswith(("6", "9")):
         return "sh"
     if code.startswith(("0", "3")):
