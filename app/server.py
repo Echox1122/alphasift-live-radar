@@ -199,6 +199,37 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _serve_indicators(self, query: dict[str, list[str]]) -> None:
+        """个股技术指标（可选增强）。只输出客观数值与观察提示，不给买卖结论。"""
+        from . import indicators, kline  # 延迟导入：pandas/数据源缺失不影响主程序
+
+        code = (query.get("code") or [""])[0].strip()
+        code = "".join(ch for ch in code if ch.isdigit())[:6]
+        if len(code) != 6:
+            self.send_json({"error": "invalid_code", "note": "需要6位股票代码"}, 400)
+            return
+        offline = (query.get("offline") or [""])[0] == "1"
+        force = (query.get("refresh") or [""])[0] == "1"
+        try:
+            kd = kline.get_kline(code, min_bars=35, allow_network=not offline, force=force)
+            tech = indicators.calculate(kd["rows"])
+            with lock:
+                meta = universe_map.get(code, {})
+                sig = next((s for s in latest_signals if s.get("code") == code), None)
+            self.send_json({
+                "code": code,
+                "name": meta.get("name", "") or (sig or {}).get("name", ""),
+                "industry": meta.get("industry", ""),
+                "price": (sig or {}).get("price", 0.0),
+                "change_pct": (sig or {}).get("change_pct", 0.0),
+                "alert_score": (sig or {}).get("score"),
+                "kline": {k: v for k, v in kd.items() if k != "rows"},
+                "technical": tech,
+                "disclaimer": "仅客观技术数值与异动提示，不构成投资建议；不提供买卖点、目标价或收益承诺。",
+            })
+        except Exception as exc:
+            self.send_json({"error": "indicators_failed", "note": str(exc)}, 500)
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -217,6 +248,8 @@ class Handler(BaseHTTPRequestHandler):
                 rows = universe
             rows = [row for row in rows if term in row.get("code", "") or term in row.get("name", "").upper()]
             self.send_json(rows[:30])
+        elif path == "/api/indicators":
+            self._serve_indicators(query)
         elif path == "/api/ai/explain":
             code = (query.get("code") or [""])[0].strip()
             cached = store.get_explanation(code) if code else None
