@@ -169,9 +169,17 @@
       if(d.error){box.innerHTML='<span style="color:var(--status-warning)">'+esc(d.note||d.error)+'</span>';return}
       const kd=d.kline||{},t=d.technical||{},inds=t.indicators||{};
       const rows=Object.entries(inds).map(([k,v])=>`<tr><td>${esc(k)}</td><td>${fmtInd(v.value)}</td><td class="muted">${esc(v.min_bars)}根</td><td class="muted">${esc(v.formula)}</td></tr>`).join("");
+      const sc=d.scoring||{};
+      const partRows=(sc.technical_parts||[]).map(p=>`<tr><td>${esc(p.name)}</td><td>${p.score==null?'<span class="muted">数据不足</span>':num(p.score,1)+" / "+p.max}</td><td>${esc(p.label||"")}</td><td class="muted">${esc(p.detail||"")}</td></tr>`).join("");
+      const scCard=`<div style="margin:8px 0;padding:8px 10px;border:1px solid rgba(128,128,128,.35);border-radius:8px">
+        <strong>综合强度 ${sc.composite==null?"--":num(sc.composite,1)}</strong>${sc.level?` <span style="padding:1px 8px;border-radius:10px;border:1px solid rgba(128,128,128,.45);font-size:12px">${esc(sc.level)}</span>`:""}
+        <span class="muted">（异动 ${sc.alert==null?"--":num(sc.alert,1)} · 技术面 ${sc.technical==null?"--":num(sc.technical,1)}）</span>
+        <div class="muted" style="margin:4px 0">${esc(sc.note||"")}</div>
+        <div style="overflow-x:auto"><table><thead><tr><th>技术面维度</th><th>得分</th><th>状态</th><th>依据</th></tr></thead><tbody>${partRows||'<tr><td colspan="4" class="empty">无分项</td></tr>'}</tbody></table></div></div>`;
       const chg=cls(d.change_pct);
       box.innerHTML=`<strong>${esc(d.name||code)}（${esc(d.code)}）</strong> · 现价 <span class="${chg}">${num(d.price)}</span> · 当日 <span class="${chg}">${signed(d.change_pct)}%</span>${d.alert_score!=null?` · 异动评分 ${num(d.alert_score,1)}`:""}
         <div class="muted" style="margin:6px 0">K线 ${esc(kd.bars||0)} 根 · ${esc(kd.note||"")} · 数据截至 ${esc(t.as_of||"--")}</div>
+        ${scCard}
         <div style="overflow-x:auto"><table><thead><tr><th>指标</th><th>最新值</th><th>最少根数</th><th>口径</th></tr></thead><tbody>${rows||'<tr><td colspan="4" class="empty">无指标</td></tr>'}</tbody></table></div>
         <div class="note">${esc(d.disclaimer||"")}</div>`;
     }catch(e){box.innerHTML='<span style="color:var(--status-danger)">查询失败：'+esc(e.message)+'</span>'}

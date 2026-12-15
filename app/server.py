@@ -150,6 +150,11 @@ def scan_once(force: bool = False) -> None:
         global last_prune
         if time.time() - last_prune > 3600:
             store.prune(7)
+            try:
+                from . import kline  # 延迟导入：未装可选依赖时不影响主流程
+                kline.prune_kline(400)
+            except Exception:
+                pass
             last_prune = time.time()
     except Exception as exc:
         with lock:
@@ -201,7 +206,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _serve_indicators(self, query: dict[str, list[str]]) -> None:
         """个股技术指标（可选增强）。只输出客观数值与观察提示，不给买卖结论。"""
-        from . import indicators, kline  # 延迟导入：pandas/数据源缺失不影响主程序
+        from . import indicators, kline, scoring  # 延迟导入：pandas/数据源缺失不影响主程序
 
         code = (query.get("code") or [""])[0].strip()
         code = "".join(ch for ch in code if ch.isdigit())[:6]
@@ -216,15 +221,17 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 meta = universe_map.get(code, {})
                 sig = next((s for s in latest_signals if s.get("code") == code), None)
+            alert_score = (sig or {}).get("score")
             self.send_json({
                 "code": code,
                 "name": meta.get("name", "") or (sig or {}).get("name", ""),
                 "industry": meta.get("industry", ""),
                 "price": (sig or {}).get("price", 0.0),
                 "change_pct": (sig or {}).get("change_pct", 0.0),
-                "alert_score": (sig or {}).get("score"),
+                "alert_score": alert_score,
                 "kline": {k: v for k, v in kd.items() if k != "rows"},
                 "technical": tech,
+                "scoring": scoring.evaluate(alert_score, tech),
                 "disclaimer": "仅客观技术数值与异动提示，不构成投资建议；不提供买卖点、目标价或收益承诺。",
             })
         except Exception as exc:

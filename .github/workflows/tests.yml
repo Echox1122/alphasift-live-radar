@@ -1,0 +1,23 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      # 核心功能零依赖；测试里仅 akshare 兼容性用例需要 pandas
+      - name: Install test deps
+        run: python -m pip install --upgrade pip pandas
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v

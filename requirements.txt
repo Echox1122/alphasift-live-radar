@@ -1,0 +1,8 @@
+# 核心运行时：零第三方依赖（Python 3.10+ 标准库即可跑实时异动雷达）
+#
+# 以下为「可选增强」依赖（日线K线 + 技术指标 + 综合评分），按需安装：
+#   pip install -r requirements.txt
+# 只装 pandas 也能用本地缓存算指标；akshare / baostock 用于联网拉取日线。
+pandas>=2.0
+akshare>=1.20.46
+baostock>=0.8.8

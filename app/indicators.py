@@ -55,14 +55,14 @@ def _rsi(close: Any, period: int) -> Any:
 def calculate(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """计算全部技术指标。rows 为 K 线列表（含 date/open/high/low/close/volume）。
 
-    返回 {bars, as_of, indicators:{name:{value,min_bars,formula}}, note}
+    返回 {bars, as_of, close, indicators:{name:{value,min_bars,formula}}, note}
     """
     try:
         import pandas as pd  # type: ignore
     except ImportError as exc:
         raise RuntimeError("技术指标需要 pandas（可选）：pip install pandas") from exc
     if not rows:
-        return {"bars": 0, "as_of": None, "indicators": {}, "note": "无K线数据"}
+        return {"bars": 0, "as_of": None, "close": None, "indicators": {}, "note": "无K线数据"}
     frame = pd.DataFrame(rows)
     for col in ("open", "high", "low", "close", "volume"):
         frame[col] = pd.to_numeric(frame.get(col), errors="coerce")
@@ -144,6 +144,7 @@ def calculate(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "bars": n,
         "as_of": str(frame["date"].iloc[-1]) if "date" in frame.columns else None,
+        "close": round(float(close.iloc[-1]), 4) if n else None,
         "indicators": ind,
         "note": "仅客观技术数值，不构成投资建议；数据不足的指标 value=null",
     }
