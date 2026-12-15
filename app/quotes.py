@@ -75,7 +75,13 @@ def fetch_all(
     batch_size: int = 500,
     max_workers: int = 2,
     delay_between_batches: float = 0.12,
+    errors_out: list[str] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], float]:
+    """批量拉取全市场行情。
+
+    errors_out: 可选列表，回填失败批次信息。部分批次失败时不再静默——
+    调用方可据此上报 state，避免 quote_count 偏少却无从排查。
+    """
     started = time.time()
     batches = [codes[i : i + batch_size] for i in range(0, len(codes), batch_size)]
     quotes: dict[str, dict[str, Any]] = {}
@@ -96,6 +102,9 @@ def fetch_all(
         for future in as_completed(futures):
             quotes.update(future.result())
 
+    if errors_out is not None:
+        errors_out.clear()
+        errors_out.extend(errors)
     if not quotes:
         raise RuntimeError("all quote batches failed: " + "; ".join(errors[:3]))
     return quotes, time.time() - started

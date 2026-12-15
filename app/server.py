@@ -42,6 +42,7 @@ state: dict[str, Any] = {
     "universe_count": 0,
     "quote_count": 0,
     "last_error": None,
+    "partial_failures": 0,
     "top_signals": [],
     "watchlist": [],
     "alerts": [],
@@ -102,10 +103,12 @@ def scan_once(force: bool = False) -> None:
             cfg = dict(config)
         if not codes:
             raise RuntimeError("股票池为空，无法扫描")
+        fetch_errors: list[str] = []
         quotes, elapsed = fetch_all(
             codes,
             batch_size=int(cfg.get("quote_batch_size", 500)),
             max_workers=int(cfg.get("max_workers", 2)),
+            errors_out=fetch_errors,
         )
         ts = now_text()
         signals, alerts = engine.update(
@@ -130,6 +133,7 @@ def scan_once(force: bool = False) -> None:
                     "scan_seconds": round(elapsed, 2),
                     "quote_count": len(quotes),
                     "last_error": None,
+                    "partial_failures": 0,
                     "top_signals": signals[: int(cfg.get("top_signals", 30))],
                     "watchlist": [
                         next((s for s in signals if s["code"] == code), {"code": code, "name": universe_snapshot.get(code, {}).get("name", "")})
@@ -139,6 +143,10 @@ def scan_once(force: bool = False) -> None:
                     "ai_configured": bool(load_env().get("OPENAI_API_KEY")),
                 }
             )
+            if fetch_errors:
+                # 部分批次失败：保留已取得行情，但显式记录缺失，便于排查 quote_count 偏少
+                state["partial_failures"] = len(fetch_errors)
+                state["last_error"] = f"部分行情批次失败({len(fetch_errors)})：" + "；".join(fetch_errors[:3])
         global last_prune
         if time.time() - last_prune > 3600:
             store.prune(7)

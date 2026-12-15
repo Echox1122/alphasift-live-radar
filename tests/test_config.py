@@ -24,6 +24,31 @@ class TestMarketStatus(unittest.TestCase):
                 self.assertEqual(config.market_status(day), "休市（法定节假日）")
                 self.assertFalse(config.is_trading(day))
 
+    def test_2027_holidays(self) -> None:
+        # 国务院办公厅 2026-11-05 通知的工作日法定假日
+        days = [
+            datetime(2027, 1, 1),    # 元旦 周五
+            datetime(2027, 2, 5),    # 春节 周五
+            datetime(2027, 2, 8),    # 春节 周一
+            datetime(2027, 4, 5),    # 清明 周一
+            datetime(2027, 5, 3),    # 劳动节 周一
+            datetime(2027, 6, 9),    # 端午 周三
+            datetime(2027, 9, 15),   # 中秋 周三
+            datetime(2027, 10, 4),   # 国庆 周一
+        ]
+        for day in days:
+            with self.subTest(day=day.date()):
+                self.assertFalse(config.is_trading(day.replace(hour=10, minute=30)))
+
+    def test_2027_makeup_weekends_stay_closed(self) -> None:
+        # 调休上班日均为周末，A 股周末休市，仍应判定为休市
+        for day in (datetime(2027, 1, 31), datetime(2027, 5, 8), datetime(2027, 10, 9)):
+            with self.subTest(day=day.date()):
+                self.assertFalse(config.is_trading(day.replace(hour=10, minute=30)))
+
+    def test_2027_normal_workday_open(self) -> None:
+        self.assertTrue(config.is_trading(datetime(2027, 3, 10, 10, 30)))  # 周三，非假日
+
     def test_normal_trading_day(self) -> None:
         day = datetime(2026, 12, 15, 10, 30)  # 周二，非节假日
         self.assertEqual(config.market_status(day), "盘中")

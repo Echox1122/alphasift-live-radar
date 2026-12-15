@@ -140,3 +140,6 @@ def prune(days: int = 7) -> None:
     with connect() as conn:
         conn.execute("DELETE FROM snapshots WHERE ts < ?", (cutoff,))
         conn.execute("DELETE FROM alerts WHERE ts < ?", (cutoff,))
+        # explanations 只按 code 保留最新一条，旧的缓存解释会随更新被覆盖，
+        # 但长期不再出现的股票会残留；按 updated_at 一并清理，避免只增不减。
+        conn.execute("DELETE FROM explanations WHERE updated_at < ?", (cutoff,))
