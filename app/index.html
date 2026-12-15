@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>AlphaSift Live Radar</title>
+  <style>
+    :root{--bg:#f5f7fb;--card:#fff;--text:#172033;--muted:#667085;--line:#e4e8f0;--brand:#2563eb;--up:#d92b2b;--down:#0a8f4d;--warn:#d97706;--shadow:0 8px 24px rgba(20,35,70,.07)}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:"Microsoft YaHei","PingFang SC",Arial,sans-serif}
+    .wrap{max-width:1440px;margin:0 auto;padding:28px 20px 52px}.head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:20px}
+    h1{margin:0 0 8px;font-size:28px}.sub{color:var(--muted);font-size:14px}.chips{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+    .chip{background:#eef2ff;color:#3730a3;border-radius:999px;padding:7px 12px;font-size:13px}.chip.green{background:#ecfdf3;color:#067647}.chip.warn{background:#fff7ed;color:#9a3412}
+    .card{background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);padding:18px;margin-bottom:18px}
+    .grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:14px}@media(max-width:1100px){.grid{grid-template-columns:repeat(3,1fr)}}@media(max-width:680px){.grid{grid-template-columns:repeat(2,1fr)}.head{flex-direction:column}.chips{justify-content:flex-start}}
+    .kpi-label{color:var(--muted);font-size:13px;margin-bottom:7px}.kpi-value{font-size:20px;font-weight:700}.section-title{margin:0 0 14px;font-size:17px}
+    table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:10px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}th:first-child,td:first-child,th:nth-child(2),td:nth-child(2),th:nth-child(3),td:nth-child(3){text-align:left}th{color:var(--muted);background:#fafbff}
+    .up{color:var(--up);font-weight:700}.down{color:var(--down);font-weight:700}.muted{color:var(--muted)}.tag{font-size:12px;padding:3px 7px;border-radius:6px;background:#f2f4f7;color:#475467}.tag.high{background:#fee2e2;color:#b91c1c}.tag.mid{background:#fef3c7;color:#92400e}
+    button{font:inherit;border:0;border-radius:8px;padding:8px 13px;background:var(--brand);color:#fff;cursor:pointer}button.secondary{background:#eef2ff;color:#3730a3}button.small{padding:5px 9px;font-size:12px}
+    textarea{width:100%;min-height:64px;resize:vertical;font:inherit;border:1px solid var(--line);border-radius:9px;padding:9px 11px}input{font:inherit;border:1px solid var(--line);border-radius:8px;padding:8px 10px;width:130px}.toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:end}label{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--muted)}
+    .alert{border-left:3px solid var(--warn);background:#fffbeb;padding:10px 12px;border-radius:8px;margin-bottom:8px;font-size:14px}.alert .time{color:var(--muted);margin-right:10px}.empty{color:var(--muted);padding:18px;text-align:center}.note{font-size:13px;color:var(--muted);line-height:1.7;margin-top:12px}
+    .ai-box{display:none;margin-top:14px;border:1px dashed #c7d2fe;background:#f8faff;border-radius:10px;padding:14px;font-size:14px;line-height:1.7}.ai-box.show{display:block}
+    code{background:#f2f4f7;border-radius:5px;padding:2px 5px}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div><h1>AlphaSift Live Radar</h1><div class="sub">A股全市场盘中异动雷达 · 免费数据源 · AI只做解释和风险复核 · 不自动交易</div></div>
+    <div class="chips">
+      <span class="chip" id="marketChip">市场：--</span><span class="chip green" id="statusChip">服务：--</span>
+      <span class="chip" id="aiChip">AI：--</span><span class="chip warn">红涨绿跌</span>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="kpi-label">股票池</div><div class="kpi-value" id="universeCount">--</div></div>
+    <div class="card"><div class="kpi-label">本次行情</div><div class="kpi-value" id="quoteCount">--</div></div>
+    <div class="card"><div class="kpi-label">扫描耗时</div><div class="kpi-value" id="scanSeconds">--</div></div>
+    <div class="card"><div class="kpi-label">最近扫描</div><div class="kpi-value" id="lastScan">--</div></div>
+    <div class="card"><div class="kpi-label">下次扫描</div><div class="kpi-value" id="nextScan">--</div></div>
+    <div class="card"><div class="kpi-label">当前异动</div><div class="kpi-value" id="alertCount">--</div></div>
+  </div>
+
+  <div class="card">
+    <h2 class="section-title">全市场异动榜</h2>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>#</th><th>名称/代码</th><th>行业</th><th>现价</th><th>当日涨跌</th><th>本轮变化</th><th>成交放大</th><th>成交额(万)</th><th>评分</th><th>触发原因</th><th>操作</th></tr></thead>
+      <tbody id="signalRows"><tr><td colspan="11" class="empty">正在加载全市场异动榜…</td></tr></tbody>
+    </table></div>
+    <div class="ai-box" id="aiBox"></div>
+  </div>
+
+  <div class="card">
+    <h2 class="section-title">自选股监控</h2>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>代码</th><th>名称</th><th>现价</th><th>当日涨跌</th><th>本轮变化</th><th>评分</th></tr></thead>
+      <tbody id="watchRows"><tr><td colspan="6" class="empty">暂无自选股行情</td></tr></tbody>
+    </table></div>
+  </div>
+
+  <div class="card">
+    <h2 class="section-title">异动提醒</h2>
+    <div id="alertList"><div class="empty">暂无提醒</div></div>
+    <div style="margin-top:12px"><button class="secondary" id="clearAlerts">清空提醒</button></div>
+    <div class="note" id="errorText"></div>
+  </div>
+
+  <div class="card">
+    <h2 class="section-title">扫描设置</h2>
+    <label>自选股代码（逗号/空格分隔）<textarea id="watchlist"></textarea></label>
+    <div class="toolbar" style="margin-top:12px">
+      <label>扫描间隔（秒）<input id="scanInterval" type="number" min="10" max="3600" step="10"></label>
+      <label>股票池刷新（分钟）<input id="universeMinutes" type="number" min="5" max="720"></label>
+      <label>当日涨跌阈值（%）<input id="dailyPct" type="number" min="0.1" step="0.1"></label>
+      <label>本轮变化阈值（%）<input id="pollPct" type="number" min="0.1" step="0.1"></label>
+      <label>成交放大倍数<input id="volMultiple" type="number" min="1" step="0.5"></label>
+      <label>异动榜数量<input id="topSignals" type="number" min="1" max="200"></label>
+      <button id="saveConfig">保存并立即扫描</button><button class="secondary" id="refreshNow">立即扫描</button>
+    </div>
+    <div class="note">免费公开行情为分钟级准实时数据，可能有数秒到数十秒延迟。系统只做提醒和研究辅助，不连接券商或账户。</div>
+  </div>
+</div>
+
+<script>
+  const $=(id)=>document.getElementById(id);
+  const esc=(v)=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+  const cls=(v)=>Number(v)>0?"up":(Number(v)<0?"down":"");
+  const num=(v,d=2)=>Number(v||0).toFixed(d);
+  const signed=(v,d=2)=>(Number(v)>0?"+":"")+num(v,d);
+
+  function renderState(d){
+    $("marketChip").textContent="市场："+(d.market_status||"--");
+    $("statusChip").textContent="服务："+(d.status||"--");
+    $("aiChip").textContent="AI："+(d.ai_configured?"已配置":"本地规则");
+    $("universeCount").textContent=d.universe_count||0;
+    $("quoteCount").textContent=d.quote_count||0;
+    $("scanSeconds").textContent=(d.scan_seconds??"--")+"s";
+    $("lastScan").textContent=d.last_scan||"--";
+    $("nextScan").textContent=d.next_scan||"--";
+    $("alertCount").textContent=(d.alerts||[]).length;
+    $("errorText").textContent=d.last_error||"";
+
+    const rows=(d.top_signals||[]).map((s,i)=>{
+      const sev=s.severity==="高"?"high":(s.severity==="中"?"mid":"");
+      return `<tr>
+        <td>${i+1}</td><td><strong>${esc(s.name)}</strong><br><span class="muted">${esc(s.code)}</span></td>
+        <td>${esc(s.industry||"--")}</td><td class="${cls(s.change_pct)}">${num(s.price)}</td>
+        <td class="${cls(s.change_pct)}">${signed(s.change_pct)}%</td><td class="${cls(s.poll_change_pct)}">${signed(s.poll_change_pct)}%</td>
+        <td>${num(s.volume_ratio,1)}x</td><td>${num(s.amount_wan,0)}</td>
+        <td><span class="tag ${sev}">${num(s.score,1)}</span></td><td>${esc((s.reasons||[]).join("；")||"--")}</td>
+        <td><button class="small secondary" onclick="explain('${esc(s.code)}')">AI复核</button></td>
+      </tr>`;
+    }).join("");
+    $("signalRows").innerHTML=rows||'<tr><td colspan="11" class="empty">当前没有达到展示条件的异动</td></tr>';
+
+    const watch=(d.watchlist||[]).map(s=>`<tr><td>${esc(s.code)}</td><td>${esc(s.name||"--")}</td><td class="${cls(s.change_pct)}">${num(s.price)}</td><td class="${cls(s.change_pct)}">${signed(s.change_pct)}%</td><td class="${cls(s.poll_change_pct)}">${signed(s.poll_change_pct)}%</td><td>${num(s.score,1)}</td></tr>`).join("");
+    $("watchRows").innerHTML=watch||'<tr><td colspan="6" class="empty">暂无自选股行情</td></tr>';
+
+    const alerts=(d.alerts||[]).slice(0,80).map(a=>`<div class="alert"><span class="time">${esc(a.ts)}</span><strong>${esc(a.name)}（${esc(a.code)}）</strong> · ${esc(a.type)}：${esc(a.message)}</div>`).join("");
+    $("alertList").innerHTML=alerts||'<div class="empty">暂无提醒</div>';
+  }
+
+  async function loadState(){try{const r=await fetch("/api/state",{cache:"no-store"});renderState(await r.json())}catch(e){$("statusChip").textContent="服务：连接失败"}}
+  async function loadConfig(){const r=await fetch("/api/config",{cache:"no-store"});const c=await r.json();$("watchlist").value=(c.watchlist||[]).join(", ");$("scanInterval").value=c.scan_interval_seconds;$("universeMinutes").value=c.universe_refresh_minutes;$("dailyPct").value=c.alert_daily_change_pct;$("pollPct").value=c.alert_poll_change_pct;$("volMultiple").value=c.alert_volume_multiplier;$("topSignals").value=c.top_signals}
+  async function post(path,payload){const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload||{})});return await r.json()}
+
+  async function explain(code){
+    const box=$("aiBox");box.classList.add("show");box.innerHTML="正在生成 "+code+" 的复核说明…";
+    try{
+      const r=await fetch("/api/ai/explain?code="+encodeURIComponent(code));const d=await r.json();
+      box.innerHTML=`<strong>${esc(d.source==="llm"?"AI复核":"本地规则复核")} · ${esc(code)}</strong><br>
+      <div>${esc(d.summary||"")}</div><br><strong>风险标记</strong><ul>${(d.risk_flags||[]).map(x=>"<li>"+esc(x)+"</li>").join("")}</ul>
+      <strong>后续观察</strong><ul>${(d.attention||[]).map(x=>"<li>"+esc(x)+"</li>").join("")}</ul>
+      <span class="muted">来源：${esc(d.source||"")} · ${esc(d.note||"仅基于结构化行情数据")}</span>`;
+    }catch(e){box.textContent="复核失败："+e.message}
+  }
+
+  $("saveConfig").addEventListener("click",async()=>{
+    await post("/api/config",{watchlist:$("watchlist").value,scan_interval_seconds:Number($("scanInterval").value),universe_refresh_minutes:Number($("universeMinutes").value),alert_daily_change_pct:Number($("dailyPct").value),alert_poll_change_pct:Number($("pollPct").value),alert_volume_multiplier:Number($("volMultiple").value),top_signals:Number($("topSignals").value)});
+    await loadState();alert("设置已保存，已立即重新扫描");
+  });
+  $("refreshNow").addEventListener("click",async()=>{await post("/api/refresh");await loadState()});
+  $("clearAlerts").addEventListener("click",async()=>{await post("/api/alerts/clear");await loadState()});
+
+  loadConfig();loadState();setInterval(loadState,5000);
+</script>
+</body>
+</html>

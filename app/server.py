@@ -1,0 +1,284 @@
+from __future__ import annotations
+
+import json
+import threading
+import time
+import urllib.parse
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from . import store
+from .ai import explain_signal
+from .config import (
+    BASE_DIR,
+    is_trading,
+    load_config,
+    load_env,
+    market_status,
+    normalize_codes,
+    save_config,
+)
+from .quotes import fetch_all
+from .signals import SignalEngine
+from .universe import get_universe
+
+HOST = "127.0.0.1"
+PORT = 8767
+INDEX_PATH = BASE_DIR / "app" / "index.html"
+
+config: dict[str, Any] = load_config()
+engine = SignalEngine()
+lock = threading.RLock()
+stop_event = threading.Event()
+
+state: dict[str, Any] = {
+    "status": "启动中",
+    "market_status": market_status(),
+    "last_scan": None,
+    "next_scan": None,
+    "scan_seconds": None,
+    "universe_count": 0,
+    "quote_count": 0,
+    "last_error": None,
+    "top_signals": [],
+    "watchlist": [],
+    "alerts": [],
+    "ai_configured": False,
+}
+
+universe: list[dict[str, Any]] = []
+universe_map: dict[str, dict[str, Any]] = {}
+latest_quotes: dict[str, dict[str, Any]] = {}
+latest_signals: list[dict[str, Any]] = []
+last_universe_load: float = 0.0
+last_prune: float = 0.0
+
+
+def now_text() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def load_universe_if_needed(force: bool = False) -> None:
+    global universe, universe_map, last_universe_load
+    with lock:
+        cfg = dict(config)
+        age = time.time() - last_universe_load
+        need = force or not universe or age >= int(cfg.get("universe_refresh_minutes", 30)) * 60
+    if not need:
+        return
+    try:
+        rows = get_universe(force=force)
+        with lock:
+            universe = rows
+            universe_map = {row["code"]: row for row in rows}
+            last_universe_load = time.time()
+            state["universe_count"] = len(rows)
+    except Exception as exc:
+        with lock:
+            state["last_error"] = f"股票池更新失败：{exc}"
+
+
+def scan_once(force: bool = False) -> None:
+    global latest_quotes, latest_signals
+    with lock:
+        cfg = dict(config)
+        status = market_status()
+        state["market_status"] = status
+        state["status"] = "扫描中"
+    if not force and not is_trading() and not cfg.get("scan_outside_hours"):
+        with lock:
+            state["status"] = "休市，保留最近数据"
+            state["last_scan"] = now_text()
+            state["next_scan"] = None
+        return
+
+    try:
+        load_universe_if_needed(force=False)
+        with lock:
+            codes = [row["code"] for row in universe]
+            universe_snapshot = dict(universe_map)
+            cfg = dict(config)
+        if not codes:
+            raise RuntimeError("股票池为空，无法扫描")
+        quotes, elapsed = fetch_all(
+            codes,
+            batch_size=int(cfg.get("quote_batch_size", 500)),
+            max_workers=int(cfg.get("max_workers", 2)),
+        )
+        ts = now_text()
+        signals, alerts = engine.update(
+            quotes,
+            universe_snapshot,
+            cfg,
+            trading=is_trading(),
+            ts=ts,
+        )
+        store.save_snapshot(ts, quotes)
+        for alert in alerts:
+            store.save_alert(alert)
+
+        with lock:
+            latest_quotes = quotes
+            latest_signals = signals
+            state.update(
+                {
+                    "status": "运行中",
+                    "last_scan": ts,
+                    "next_scan": time.strftime("%H:%M:%S", time.localtime(time.time() + int(cfg.get("scan_interval_seconds", 60)))),
+                    "scan_seconds": round(elapsed, 2),
+                    "quote_count": len(quotes),
+                    "last_error": None,
+                    "top_signals": signals[: int(cfg.get("top_signals", 30))],
+                    "watchlist": [
+                        next((s for s in signals if s["code"] == code), {"code": code, "name": universe_snapshot.get(code, {}).get("name", "")})
+                        for code in cfg.get("watchlist", [])
+                    ],
+                    "alerts": store.recent_alerts(100),
+                    "ai_configured": bool(load_env().get("OPENAI_API_KEY")),
+                }
+            )
+        global last_prune
+        if time.time() - last_prune > 3600:
+            store.prune(7)
+            last_prune = time.time()
+    except Exception as exc:
+        with lock:
+            state["status"] = "扫描失败"
+            state["last_error"] = str(exc)
+            state["last_scan"] = now_text()
+            if not state["top_signals"]:
+                state["top_signals"] = []
+            state["alerts"] = store.recent_alerts(100)
+
+
+def scan_loop() -> None:
+    scan_once(force=True)
+    while not stop_event.wait(2):
+        with lock:
+            interval = int(config.get("scan_interval_seconds", 60))
+            last = state.get("last_scan")
+        elapsed = 999
+        if last:
+            try:
+                elapsed = (datetime.now() - datetime.strptime(last, "%Y-%m-%d %H:%M:%S")).total_seconds()
+            except Exception:
+                elapsed = 999
+        if elapsed >= interval:
+            scan_once(force=False)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return
+
+    def send_json(self, data: Any, status: int = 200) -> None:
+        body = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_html(self) -> None:
+        body = INDEX_PATH.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+        if path in ("/", "/index.html"):
+            self.send_html()
+        elif path == "/api/state":
+            with lock:
+                self.send_json({**state})
+        elif path == "/api/config":
+            with lock:
+                self.send_json({**config, "ai_configured": bool(load_env().get("OPENAI_API_KEY"))})
+        elif path == "/api/search":
+            term = (query.get("q") or [""])[0].strip().upper()
+            with lock:
+                rows = universe
+            rows = [row for row in rows if term in row.get("code", "") or term in row.get("name", "").upper()]
+            self.send_json(rows[:30])
+        elif path == "/api/ai/explain":
+            code = (query.get("code") or [""])[0].strip()
+            cached = store.get_explanation(code) if code else None
+            if cached:
+                self.send_json(cached)
+                return
+            with lock:
+                signal = next((s for s in latest_signals if s.get("code") == code), None)
+            if not signal:
+                self.send_json({"error": "signal_not_found"}, 404)
+                return
+            result = explain_signal(signal)
+            store.save_explanation(code, result)
+            self.send_json(result)
+        elif path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+        else:
+            self.send_json({"error": "not_found"}, 404)
+
+    def do_POST(self) -> None:
+        global config, latest_quotes, latest_signals
+        path = self.path.split("?", 1)[0]
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception:
+            self.send_json({"error": "invalid_json"}, 400)
+            return
+
+        if path in ("/api/config", "/api/watchlist"):
+            with lock:
+                merged = dict(config)
+                if path == "/api/watchlist":
+                    merged["watchlist"] = normalize_codes(payload.get("watchlist"))
+                else:
+                    merged.update(payload)
+                config = save_config(merged)
+                engine.reset()
+                state["ai_configured"] = bool(load_env().get("OPENAI_API_KEY"))
+            scan_once(force=True)
+            self.send_json({"ok": True, "config": config})
+        elif path == "/api/refresh":
+            scan_once(force=True)
+            self.send_json({"ok": True})
+        elif path == "/api/alerts/clear":
+            store.clear_alerts()
+            with lock:
+                state["alerts"] = []
+            self.send_json({"ok": True})
+        else:
+            self.send_json({"error": "not_found"}, 404)
+
+
+def main() -> None:
+    store.init_db()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    worker = threading.Thread(target=scan_loop, name="full-market-scanner", daemon=True)
+    worker.start()
+    print(f"AlphaSift Live Radar started: http://{HOST}:{PORT}/")
+    print(f"Config: {BASE_DIR / 'config.json'}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_event.set()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

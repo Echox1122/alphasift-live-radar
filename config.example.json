@@ -1,0 +1,21 @@
+{
+  "scan_interval_seconds": 60,
+  "universe_refresh_minutes": 30,
+  "quote_batch_size": 500,
+  "max_workers": 2,
+  "scan_outside_hours": false,
+  "watchlist": [
+    "601997",
+    "601117",
+    "600741",
+    "002466",
+    "601233"
+  ],
+  "alert_daily_change_pct": 3.0,
+  "alert_poll_change_pct": 0.8,
+  "alert_volume_multiplier": 3.0,
+  "min_volume_delta": 1000,
+  "alert_cooldown_minutes": 15,
+  "top_signals": 30,
+  "ai_explain_top_n": 5
+}
