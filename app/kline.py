@@ -200,6 +200,18 @@ def load_kline(code: str, limit: int | None = None) -> list[dict[str, Any]]:
     return data[-limit:] if limit else data
 
 
+def list_codes(min_bars: int = 0) -> list[str]:
+    """列出本地有日线的代码（可按最少根数过滤），供研究/检验脚本使用。"""
+    init_kline_table()
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT code, COUNT(*) AS n FROM daily_kline GROUP BY code "
+            "HAVING COUNT(*) >= ? ORDER BY code",
+            (max(0, int(min_bars)),),
+        ).fetchall()
+    return [r["code"] for r in rows]
+
+
 def latest_date(code: str) -> str | None:
     init_kline_table()
     with _connect() as conn:

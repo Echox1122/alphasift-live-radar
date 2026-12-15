@@ -80,6 +80,14 @@ def _num(value: Any) -> float | None:
     return f if f == f else None  # 过滤 NaN
 
 
+def level_of(score: float | int | None) -> str | None:
+    """把 0-100 分数映射为强弱描述；None / NaN 返回 None。"""
+    value = _num(score)
+    if value is None:
+        return None
+    return next(label for threshold, label in LEVELS if value >= threshold)
+
+
 def _part(key: str, name: str, pts: float | None, label: str, detail: str) -> dict[str, Any]:
     return {
         "key": key,
@@ -179,7 +187,7 @@ def technical_score(tech: dict[str, Any] | None) -> dict[str, Any]:
         }
     raw = sum(p["score"] for p in valid) / (DIM_MAX * len(valid)) * 100.0
     score = round(raw, 1)
-    level = next(label for threshold, label in LEVELS if score >= threshold)
+    level = level_of(score)
     note = "技术面 5 个维度各 20 分，数据不足的维度不计分并按可用维度折算"
     if missing:
         note += f"；本次缺失维度：{', '.join(missing)}"
@@ -215,7 +223,7 @@ def composite_of(alert_score: float | int | None, tech_score: float | int | None
         composite = round(WEIGHT_ALERT * alert + WEIGHT_TECH * tech_s, 1)
         used = weights
         note = f"综合分 = {WEIGHT_ALERT}×异动 {alert:.1f} + {WEIGHT_TECH}×技术面 {tech_s:.1f}"
-    level = next(label for threshold, label in LEVELS if composite >= threshold)
+    level = level_of(composite)
     return {"composite": composite, "level": level, "weights_used": used, "note": note}
 
 
