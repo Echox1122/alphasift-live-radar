@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 import warnings
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -19,6 +20,12 @@ from .config import DATA_DIR
 
 DB_PATH = DATA_DIR / "radar.db"
 KLINE_COLUMNS = ["code", "date", "open", "high", "low", "close", "volume", "amount"]
+
+# baostock 底层是"登录一次拿一条 socket"的会话式接口，反复 login/logout 单只就要 1~2 秒。
+# 这里复用会话：首次调用登录一次，之后所有查询共用一个连接；连接异常时自动重登一次。
+# 锁是必须的：baostock 客户端非线程安全，并发查询会串数据。
+_BS_LOCK = threading.Lock()
+_BS_STATE: dict[str, bool] = {"logged_in": False}
 
 
 def _connect() -> sqlite3.Connection:
@@ -115,26 +122,55 @@ def fetch_akshare(code: str, start: str, end: str) -> list[dict[str, Any]]:
 
 
 def fetch_baostock(code: str, start: str, end: str) -> list[dict[str, Any]]:
-    """Baostock 日线，前复权（adjustflag=2）。延迟导入。"""
+    """Baostock 日线，前复权（adjustflag=2）。延迟导入，会话复用。
+
+    会话复用：首次调用登录一次并保持，后续查询不再 login/logout；
+    查询异常（多为长连接被服务端断开）时标记会话失效、重登一次再重试。
+    调用方仍无需关心登录状态；进程退出前可调 close_baostock() 优雅登出。
+    """
     try:
         import baostock as bs  # type: ignore
     except ImportError as exc:
         raise RuntimeError("未安装 baostock（可选）：pip install baostock") from exc
     prefix = "sh" if code.startswith(("6", "9")) else ("sz" if code.startswith(("0", "3")) else "bj")
-    lg = bs.login()
-    if lg.error_code != "0":
-        raise RuntimeError(f"baostock 登录失败: {lg.error_msg}")
-    try:
-        rs = bs.query_history_k_data_plus(
-            f"{prefix}.{code}", "date,open,high,low,close,volume,amount",
-            start_date=start, end_date=end, frequency="d", adjustflag="2",
-        )
-        rows: list[dict[str, Any]] = []
-        while rs.next():
-            rows.append(dict(zip(rs.fields, rs.get_row_data())))
-        return rows
-    finally:
-        bs.logout()
+    with _BS_LOCK:
+        for attempt in (0, 1):
+            if not _BS_STATE["logged_in"]:
+                lg = bs.login()
+                if getattr(lg, "error_code", "0") != "0":
+                    raise RuntimeError(f"baostock 登录失败: {getattr(lg, 'error_msg', '')}")
+                _BS_STATE["logged_in"] = True
+            try:
+                rs = bs.query_history_k_data_plus(
+                    f"{prefix}.{code}", "date,open,high,low,close,volume,amount",
+                    start_date=start, end_date=end, frequency="d", adjustflag="2",
+                )
+                if getattr(rs, "error_code", "0") != "0":
+                    raise RuntimeError(f"baostock 查询失败: {getattr(rs, 'error_msg', '')}")
+                rows: list[dict[str, Any]] = []
+                while rs.next():
+                    rows.append(dict(zip(rs.fields, rs.get_row_data())))
+                return rows
+            except Exception:
+                # 会话可能已失效：置为未登录，下一轮循环重登重试；第二次仍失败则抛出
+                _BS_STATE["logged_in"] = False
+                if attempt == 1:
+                    raise
+    return []
+
+
+def close_baostock() -> None:
+    """优雅登出 baostock（服务退出时调用；不调用也不会残留，进程结束即断开）。"""
+    with _BS_LOCK:
+        if not _BS_STATE["logged_in"]:
+            return
+        try:
+            import baostock as bs  # type: ignore
+            bs.logout()
+        except Exception:
+            pass
+        finally:
+            _BS_STATE["logged_in"] = False
 
 
 def save_kline(rows: list[dict[str, Any]]) -> int:
@@ -248,3 +284,46 @@ def prune_kline(days: int = 400) -> None:
     init_kline_table()
     with _connect() as conn:
         conn.execute("DELETE FROM daily_kline WHERE date < ?", (cutoff,))
+
+
+def prefetch(codes: list[str], *, limit: int = 30, lookback_days: int = 400,
+             source: str = "auto") -> dict[str, Any]:
+    """批量预取（关注池/自选股）日线。
+
+    - 顺序拉取：baostock 会话本就串行，并发只会加剧限流风险；
+    - 去重 + 截断到 limit（默认 30，上限 50），防止一次打爆数据源；
+    - 单只失败不影响其余，失败明细进 failed，便于前端提示。
+    """
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in codes or []:
+        code = str(raw).strip()
+        if len(code) == 6 and code.isdigit() and code not in seen:
+            seen.add(code)
+            normalized.append(code)
+    limit = max(1, min(50, int(limit)))
+    truncated = len(normalized) > limit
+    targets = normalized[:limit]
+
+    ok, rows_total, failed = 0, 0, []
+    for code in targets:
+        try:
+            n = update_kline(code, source=source, lookback_days=lookback_days)
+        except Exception as exc:  # noqa: BLE001 - 单只失败不能拖垮整批
+            failed.append({"code": code, "error": str(exc)})
+            continue
+        if n > 0:
+            ok += 1
+            rows_total += n
+        elif load_kline(code, limit=1):
+            ok += 1  # 返回 0 但本地有数据：视为已是最新
+        else:
+            failed.append({"code": code, "error": "无数据（数据源不可用或代码无日线）"})
+    return {
+        "requested": len(targets),
+        "ok": ok,
+        "rows": rows_total,
+        "failed": failed,
+        "truncated": truncated,
+        "codes": targets,
+    }

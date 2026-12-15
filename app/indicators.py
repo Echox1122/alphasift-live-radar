@@ -148,3 +148,40 @@ def calculate(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "indicators": ind,
         "note": "仅客观技术数值，不构成投资建议；数据不足的指标 value=null",
     }
+
+
+def chart_series(rows: list[dict[str, Any]], bars: int = 90) -> dict[str, Any]:
+    """给前端迷你图画序列：尾部 bars 根的收盘 / MA20 / BOLL 上下轨。
+
+    口径与 calculate() 完全一致（MA20 用简单均线、BOLL 用 ddof=1 的 2 倍标准差），
+    所以图上最后一点必然等于指标表里的 MA20 / BOLL 数值，方便核对。
+    数据不足的位置返回 None（JSON null），前端按可用点绘制。
+    """
+    try:
+        import pandas as pd  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError("技术指标需要 pandas（可选）：pip install pandas") from exc
+    bars = max(2, min(240, int(bars)))
+    if not rows:
+        return {"bars": 0, "dates": [], "close": [], "ma20": [], "boll_upper": [], "boll_lower": []}
+    frame = pd.DataFrame(rows)
+    frame["close"] = pd.to_numeric(frame.get("close"), errors="coerce")
+    frame = frame.dropna(subset=["close"]).reset_index(drop=True)
+    close = frame["close"]
+    ma20 = close.rolling(20).mean()
+    std = close.rolling(20).std(ddof=1)
+    upper = ma20 + 2 * std
+    lower = ma20 - 2 * std
+
+    def tail(series: Any) -> list[float | None]:
+        return [None if pd.isna(v) else round(float(v), 3) for v in series.iloc[-bars:]]
+
+    dates = [str(d) for d in frame["date"].iloc[-bars:]] if "date" in frame.columns else []
+    return {
+        "bars": int(min(bars, len(frame))),
+        "dates": dates,
+        "close": tail(close),
+        "ma20": tail(ma20),
+        "boll_upper": tail(upper),
+        "boll_lower": tail(lower),
+    }

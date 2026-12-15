@@ -56,6 +56,19 @@ latest_signals: list[dict[str, Any]] = []
 last_universe_load: float = 0.0
 last_prune: float = 0.0
 
+# 指标接口内存缓存：同一代码+模式在 TTL 内直接复用上次结果，避免重复算 pandas / 重复联网。
+# _indicator_locks 做同代码并发去重：慢查询只跑一次，其余请求排队后命中缓存。
+INDICATOR_CACHE_SECONDS = 60
+_indicator_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_indicator_locks: dict[str, threading.Lock] = {}
+_indicator_cache_lock = threading.Lock()
+
+
+def clear_indicator_cache() -> None:
+    """清空指标缓存（测试与配置变更时调用）。"""
+    with _indicator_cache_lock:
+        _indicator_cache.clear()
+
 
 def now_text() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -182,6 +195,21 @@ def scan_loop() -> None:
             scan_once(force=False)
 
 
+def prefetch_watchlist() -> dict[str, Any] | None:
+    """预取自选股日线（启动时按需触发，也可由 /api/kline/prefetch 主动调用）。"""
+    try:
+        from . import kline  # 延迟导入
+        with lock:
+            codes = list(config.get("watchlist", []))
+            limit = int(config.get("kline_prefetch_limit", 30))
+            source = str(config.get("kline_prefetch_source", "auto"))
+        return kline.prefetch(codes, limit=limit, source=source)
+    except Exception as exc:  # noqa: BLE001 - 预取失败不影响主流程
+        with lock:
+            state["last_error"] = f"K线预取失败：{exc}"
+        return None
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         return
@@ -204,6 +232,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _cached_indicator(self, key: str, ttl: int) -> dict[str, Any] | None:
+        if ttl <= 0:
+            return None
+        with _indicator_cache_lock:
+            hit = _indicator_cache.get(key)
+        if not hit:
+            return None
+        stored_at, payload = hit
+        if time.time() - stored_at > ttl:
+            return None
+        return payload
+
     def _serve_indicators(self, query: dict[str, list[str]]) -> None:
         """个股技术指标（可选增强）。只输出客观数值与观察提示，不给买卖结论。"""
         from . import indicators, kline, scoring  # 延迟导入：pandas/数据源缺失不影响主程序
@@ -215,27 +255,49 @@ class Handler(BaseHTTPRequestHandler):
             return
         offline = (query.get("offline") or [""])[0] == "1"
         force = (query.get("refresh") or [""])[0] == "1"
-        try:
-            kd = kline.get_kline(code, min_bars=35, allow_network=not offline, force=force)
-            tech = indicators.calculate(kd["rows"])
-            with lock:
-                meta = universe_map.get(code, {})
-                sig = next((s for s in latest_signals if s.get("code") == code), None)
-            alert_score = (sig or {}).get("score")
-            self.send_json({
-                "code": code,
-                "name": meta.get("name", "") or (sig or {}).get("name", ""),
-                "industry": meta.get("industry", ""),
-                "price": (sig or {}).get("price", 0.0),
-                "change_pct": (sig or {}).get("change_pct", 0.0),
-                "alert_score": alert_score,
-                "kline": {k: v for k, v in kd.items() if k != "rows"},
-                "technical": tech,
-                "scoring": scoring.evaluate(alert_score, tech),
-                "disclaimer": "仅客观技术数值与异动提示，不构成投资建议；不提供买卖点、目标价或收益承诺。",
-            })
-        except Exception as exc:
-            self.send_json({"error": "indicators_failed", "note": str(exc)}, 500)
+        ttl = int(config.get("indicator_cache_seconds", INDICATOR_CACHE_SECONDS) or 0)
+        key = f"{code}:{1 if offline else 0}"
+
+        if not force:
+            cached = self._cached_indicator(key, ttl)
+            if cached is not None:
+                self.send_json({**cached, "cached": True})
+                return
+        with _indicator_cache_lock:
+            code_lock = _indicator_locks.setdefault(code, threading.Lock())
+        with code_lock:
+            # 拿到锁后再查一次：可能刚才排在别的请求后面，缓存已被填好
+            if not force:
+                cached = self._cached_indicator(key, ttl)
+                if cached is not None:
+                    self.send_json({**cached, "cached": True})
+                    return
+            try:
+                kd = kline.get_kline(code, min_bars=35, allow_network=not offline, force=force)
+                tech = indicators.calculate(kd["rows"])
+                with lock:
+                    meta = universe_map.get(code, {})
+                    sig = next((s for s in latest_signals if s.get("code") == code), None)
+                alert_score = (sig or {}).get("score")
+                payload = {
+                    "code": code,
+                    "name": meta.get("name", "") or (sig or {}).get("name", ""),
+                    "industry": meta.get("industry", ""),
+                    "price": (sig or {}).get("price", 0.0),
+                    "change_pct": (sig or {}).get("change_pct", 0.0),
+                    "alert_score": alert_score,
+                    "kline": {k: v for k, v in kd.items() if k != "rows"},
+                    "technical": tech,
+                    "chart": indicators.chart_series(kd["rows"], 90),
+                    "scoring": scoring.evaluate(alert_score, tech),
+                    "disclaimer": "仅客观技术数值与异动提示，不构成投资建议；不提供买卖点、目标价或收益承诺。",
+                }
+                if ttl > 0:
+                    with _indicator_cache_lock:
+                        _indicator_cache[key] = (time.time(), payload)
+                self.send_json({**payload, "cached": False})
+            except Exception as exc:
+                self.send_json({"error": "indicators_failed", "note": str(exc)}, 500)
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -308,6 +370,23 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 state["alerts"] = []
             self.send_json({"ok": True})
+        elif path == "/api/kline/prefetch":
+            from . import kline  # 延迟导入
+
+            codes = payload.get("codes")
+            if not codes:
+                with lock:
+                    codes = list(config.get("watchlist", []))
+            elif isinstance(codes, str):
+                codes = normalize_codes(codes)
+            limit = int(payload.get("limit") or 30)
+            source = str(payload.get("source") or "auto")
+            try:
+                result = kline.prefetch(codes, limit=limit, source=source)
+            except Exception as exc:
+                self.send_json({"error": "prefetch_failed", "note": str(exc)}, 500)
+                return
+            self.send_json({"ok": True, **result})
         else:
             self.send_json({"error": "not_found"}, 404)
 
@@ -317,6 +396,8 @@ def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     worker = threading.Thread(target=scan_loop, name="full-market-scanner", daemon=True)
     worker.start()
+    if config.get("kline_prefetch_on_start"):
+        threading.Thread(target=prefetch_watchlist, name="kline-prefetch", daemon=True).start()
     print(f"AlphaSift Live Radar started: http://{HOST}:{PORT}/")
     print(f"Config: {BASE_DIR / 'config.json'}")
     try:
@@ -326,6 +407,11 @@ def main() -> None:
     finally:
         stop_event.set()
         server.server_close()
+        try:
+            from . import kline
+            kline.close_baostock()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

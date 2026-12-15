@@ -65,6 +65,7 @@
       <label>股票代码<input id="techCode" inputmode="numeric" maxlength="6" placeholder="如 600519" value="600519"></label>
       <button id="techQuery">查询指标</button>
       <button class="secondary" id="techRefresh">强制更新K线</button>
+      <button class="secondary" id="techPrefetch">预取自选股K线</button>
       <label style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" id="techOffline" style="width:auto">仅用本地缓存</label>
     </div>
     <div id="techResult" class="note" style="margin-top:12px">输入代码查询日线技术指标；首次查询会联网拉取历史K线，未安装 akshare/baostock 时可用缓存或提示降级。</div>
@@ -151,6 +152,32 @@
     }catch(e){box.textContent="复核失败："+e.message}
   }
 
+  function drawSpark(ch){
+    const c=(ch&&ch.close)||[]; if(c.length<2) return "";
+    const ma=ch.ma20||[],up=ch.boll_upper||[],lo=ch.boll_lower||[],ds=ch.dates||[];
+    const W=720,H=170,P=10,n=c.length;
+    const vals=c.concat(up.filter(v=>v!=null),lo.filter(v=>v!=null));
+    const min=Math.min.apply(null,vals),max=Math.max.apply(null,vals),span=(max-min)||1;
+    const x=i=>P+(W-2*P)*i/(n-1), y=v=>P+(H-2*P)*(1-(v-min)/span);
+    const pts=arr=>arr.map((v,i)=>v==null?null:(x(i).toFixed(1)+","+y(v).toFixed(1))).filter(Boolean).join(" ");
+    const bandIdx=[]; up.forEach((v,i)=>{if(v!=null&&lo[i]!=null)bandIdx.push(i)});
+    let band="";
+    if(bandIdx.length>1){
+      const f=bandIdx.map(i=>x(i).toFixed(1)+","+y(up[i]).toFixed(1));
+      const b=bandIdx.slice().reverse().map(i=>x(i).toFixed(1)+","+y(lo[i]).toFixed(1));
+      band=`<polygon points="${f.concat(b).join(" ")}" fill="rgba(37,99,235,.09)"/>`;
+    }
+    const upL=pts(up),loL=pts(lo),maL=pts(ma);
+    return `<div class="muted" style="margin:6px 0 2px">近 ${n} 日收盘走势（<span style="color:var(--brand)">蓝线=收盘</span> · <span style="color:#b45309">橙虚线=MA20</span> · 灰线/浅蓝带=BOLL 上下轨）· 区间 ${num(min,2)} ~ ${num(max,2)}</div>
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="width:100%;height:170px;display:block;background:#fafbff;border:1px solid var(--line);border-radius:8px">
+        ${band}
+        ${upL?`<polyline points="${upL}" fill="none" stroke="#cbd5e1" stroke-width="1"/>`:""}
+        ${loL?`<polyline points="${loL}" fill="none" stroke="#cbd5e1" stroke-width="1"/>`:""}
+        ${maL?`<polyline points="${maL}" fill="none" stroke="#d97706" stroke-width="1.2" stroke-dasharray="4 3"/>`:""}
+        <polyline points="${pts(c)}" fill="none" stroke="var(--brand)" stroke-width="1.8" stroke-linejoin="round"/>
+      </svg>
+      <div class="muted" style="display:flex;justify-content:space-between">${esc(ds[0]||"")}<span>${esc(ds[ds.length-1]||"")}</span></div>`;
+  }
   function fmtInd(v){
     if(v===null||v===undefined) return '<span class="muted">数据不足</span>';
     if(typeof v==="object") return Object.entries(v).map(([k,x])=>`${esc(k)} ${num(x,4)}`).join(" · ");
@@ -180,12 +207,26 @@
       box.innerHTML=`<strong>${esc(d.name||code)}（${esc(d.code)}）</strong> · 现价 <span class="${chg}">${num(d.price)}</span> · 当日 <span class="${chg}">${signed(d.change_pct)}%</span>${d.alert_score!=null?` · 异动评分 ${num(d.alert_score,1)}`:""}
         <div class="muted" style="margin:6px 0">K线 ${esc(kd.bars||0)} 根 · ${esc(kd.note||"")} · 数据截至 ${esc(t.as_of||"--")}</div>
         ${scCard}
+        ${drawSpark(d.chart)}
         <div style="overflow-x:auto"><table><thead><tr><th>指标</th><th>最新值</th><th>最少根数</th><th>口径</th></tr></thead><tbody>${rows||'<tr><td colspan="4" class="empty">无指标</td></tr>'}</tbody></table></div>
         <div class="note">${esc(d.disclaimer||"")}</div>`;
     }catch(e){box.innerHTML='<span style="color:var(--status-danger)">查询失败：'+esc(e.message)+'</span>'}
   }
   $("techQuery").addEventListener("click",()=>queryTech(false));
   $("techRefresh").addEventListener("click",()=>queryTech(true));
+  $("techPrefetch").addEventListener("click",async()=>{
+    const box=$("techResult");
+    box.textContent="正在预取自选股日线（逐只拉取，首次可能需几十秒）…";
+    try{
+      const r=await fetch("/api/kline/prefetch",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+      const d=await r.json();
+      if(d.error){box.innerHTML='<span style="color:var(--warn)">预取失败：'+esc(d.note||d.error)+'</span>';return}
+      const fails=(d.failed||[]);
+      box.innerHTML=`<strong>预取完成</strong>：请求 ${esc(d.requested)} 只，成功 ${esc(d.ok)} 只，新增/更新 ${esc(d.rows)} 根K线`+
+        (fails.length?` · <span style="color:var(--warn)">失败 ${fails.length} 只（${fails.slice(0,5).map(f=>esc(f.code)).join("、")}${fails.length>5?" 等":""}）</span>`:"")+
+        (d.truncated?" · 超出上限已截断":"")+`<div class="muted">现在点"查询指标"会直接命中本地缓存，不再联网。</div>`;
+    }catch(e){box.innerHTML='<span style="color:var(--up)">预取失败：'+esc(e.message)+'</span>'}
+  });
 
   $("saveConfig").addEventListener("click",async()=>{
     await post("/api/config",{watchlist:$("watchlist").value,scan_interval_seconds:Number($("scanInterval").value),universe_refresh_minutes:Number($("universeMinutes").value),alert_daily_change_pct:Number($("dailyPct").value),alert_poll_change_pct:Number($("pollPct").value),alert_volume_multiplier:Number($("volMultiple").value),top_signals:Number($("topSignals").value)});

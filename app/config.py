@@ -28,6 +28,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ai_explain_top_n": 5,
     "holidays": [],            # 追加休市日 YYYY-MM-DD，内置表之外的
     "extra_trading_days": [],  # 调休开市日 YYYY-MM-DD，优先级高于 holidays
+    "indicator_cache_seconds": 60,   # /api/indicators 内存缓存秒数，0 表示不缓存
+    "kline_prefetch_on_start": False,  # 启动时是否预取自选股日线
+    "kline_prefetch_limit": 30,        # 单次预取最多几只
+    "kline_prefetch_source": "auto",   # 预取数据源：auto / akshare / baostock
 }
 
 

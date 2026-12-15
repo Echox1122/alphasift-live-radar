@@ -91,5 +91,59 @@ class TestIndicatorsEdge(unittest.TestCase):
             self.assertEqual(meta["min_bars"], indicators.MIN_BARS[name])
 
 
+class TestChartSeries(unittest.TestCase):
+    def test_tail_length_and_alignment(self) -> None:
+        rows = seq(60, trend=0.1)
+        ch = indicators.chart_series(rows, bars=90)
+        self.assertEqual(ch["bars"], 60)
+        self.assertEqual(len(ch["close"]), 60)
+        self.assertEqual(len(ch["dates"]), 60)
+        self.assertEqual(len(ch["ma20"]), 60)
+        self.assertEqual(len(ch["boll_upper"]), 60)
+        self.assertEqual(len(ch["boll_lower"]), 60)
+        self.assertAlmostEqual(ch["close"][-1], rows[-1]["close"], places=3)
+        self.assertEqual(ch["dates"][0], rows[0]["date"])
+
+    def test_bars_windows_last_n(self) -> None:
+        rows = seq(60, trend=0.1)
+        ch = indicators.chart_series(rows, bars=10)
+        self.assertEqual(ch["bars"], 10)
+        self.assertEqual(ch["dates"][0], rows[-10]["date"])
+        self.assertAlmostEqual(ch["close"][-1], rows[-1]["close"], places=3)
+
+    def test_consistent_with_indicator_values(self) -> None:
+        """图上最后一点必须等于指标表里的 MA20 / BOLL，避免两处口径漂移。"""
+        rows = seq(60, trend=0.1)
+        ind = indicators.calculate(rows)["indicators"]
+        ch = indicators.chart_series(rows, bars=30)
+        self.assertAlmostEqual(ch["ma20"][-1], ind["ma20"]["value"], places=3)
+        self.assertAlmostEqual(ch["boll_upper"][-1], ind["boll"]["value"]["upper"], places=3)
+        self.assertAlmostEqual(ch["boll_lower"][-1], ind["boll"]["value"]["lower"], places=3)
+
+    def test_prefix_none_before_enough_bars(self) -> None:
+        rows = seq(30, trend=0.1)
+        ch = indicators.chart_series(rows, bars=30)
+        self.assertTrue(all(v is None for v in ch["ma20"][:19]))  # 前 19 根不足 20 日
+        self.assertIsNotNone(ch["ma20"][19])
+        self.assertTrue(all(v is None for v in ch["boll_upper"][:19]))
+
+    def test_short_history(self) -> None:
+        rows = seq(5, trend=0.1)
+        ch = indicators.chart_series(rows)
+        self.assertEqual(ch["bars"], 5)
+        self.assertTrue(all(v is None for v in ch["ma20"]))
+        self.assertAlmostEqual(ch["close"][-1], rows[-1]["close"], places=3)
+
+    def test_empty_rows(self) -> None:
+        ch = indicators.chart_series([])
+        self.assertEqual(ch["bars"], 0)
+        self.assertEqual(ch["close"], [])
+        self.assertEqual(ch["dates"], [])
+
+    def test_calculate_includes_close(self) -> None:
+        res = indicators.calculate(seq(30, trend=0.1))
+        self.assertAlmostEqual(res["close"], seq(30, trend=0.1)[-1]["close"], places=3)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,5 +19,9 @@
   "top_signals": 30,
   "ai_explain_top_n": 5,
   "holidays": [],
-  "extra_trading_days": []
+  "extra_trading_days": [],
+  "indicator_cache_seconds": 60,
+  "kline_prefetch_on_start": false,
+  "kline_prefetch_limit": 30,
+  "kline_prefetch_source": "auto"
 }

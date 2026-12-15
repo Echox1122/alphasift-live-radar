@@ -151,5 +151,159 @@ class TestAkshareCompat(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
+class _FakeResultSet:
+    """模拟 baostock 的 ResultData：next() 迭代 + fields/get_row_data。"""
+
+    def __init__(self, rows: list[list[str]], error_code: str = "0") -> None:
+        self.fields = ["date", "open", "high", "low", "close", "volume", "amount"]
+        self._rows = rows
+        self._i = -1
+        self.error_code = error_code
+        self.error_msg = ""
+
+    def next(self) -> bool:
+        self._i += 1
+        return self._i < len(self._rows)
+
+    def get_row_data(self) -> list[str]:
+        return self._rows[self._i]
+
+
+class _FakeBaostock:
+    """假 baostock 模块：统计 login/logout 次数，可注入查询异常或空结果。"""
+
+    def __init__(self, fail_first: bool = False, error_code: str = "0") -> None:
+        self.logins = 0
+        self.logouts = 0
+        self.queries = 0
+        self.fail_first = fail_first
+        self.error_code = error_code
+
+    def login(self):
+        self.logins += 1
+        return type("LG", (), {"error_code": "0", "error_msg": ""})()
+
+    def logout(self):
+        self.logouts += 1
+        return type("LG", (), {"error_code": "0", "error_msg": ""})()
+
+    def query_history_k_data_plus(self, *args, **kwargs):
+        self.queries += 1
+        if self.fail_first and self.queries == 1:
+            raise ConnectionError("socket closed")
+        return _FakeResultSet([["2026-12-01", "10", "11", "9", "10.5", "1000", "10500"]],
+                              error_code=self.error_code)
+
+
+class TestBaostockSession(unittest.TestCase):
+    def setUp(self) -> None:
+        kline._BS_STATE["logged_in"] = False
+
+    def tearDown(self) -> None:
+        kline._BS_STATE["logged_in"] = False
+
+    def test_login_once_across_calls(self) -> None:
+        import sys
+        fake = _FakeBaostock()
+        with mock.patch.dict(sys.modules, {"baostock": fake}):
+            r1 = kline.fetch_baostock("600519", "2026-11-01", "2026-12-15")
+            r2 = kline.fetch_baostock("000001", "2026-11-01", "2026-12-15")
+        self.assertEqual(len(r1), 1)
+        self.assertEqual(len(r2), 1)
+        self.assertEqual(fake.logins, 1)   # 两次查询只登录一次
+        self.assertEqual(fake.logouts, 0)  # 中间不登出，保持会话
+        self.assertEqual(fake.queries, 2)
+
+    def test_relogin_and_retry_on_failure(self) -> None:
+        import sys
+        fake = _FakeBaostock(fail_first=True)
+        with mock.patch.dict(sys.modules, {"baostock": fake}):
+            rows = kline.fetch_baostock("600519", "2026-11-01", "2026-12-15")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(fake.logins, 2)   # 首次失败后重登重试
+        self.assertEqual(fake.queries, 2)
+
+    def test_raises_after_two_failures(self) -> None:
+        import sys
+
+        class AlwaysFail(_FakeBaostock):
+            def query_history_k_data_plus(self, *a, **k):
+                self.queries += 1
+                raise ConnectionError("always down")
+
+        fake = AlwaysFail()
+        with mock.patch.dict(sys.modules, {"baostock": fake}):
+            with self.assertRaises(ConnectionError):
+                kline.fetch_baostock("600519", "2026-11-01", "2026-12-15")
+        self.assertEqual(fake.logins, 2)
+        self.assertFalse(kline._BS_STATE["logged_in"])
+
+    def test_error_code_raises(self) -> None:
+        import sys
+        fake = _FakeBaostock(error_code="10001")
+        with mock.patch.dict(sys.modules, {"baostock": fake}):
+            with self.assertRaises(RuntimeError):
+                kline.fetch_baostock("600519", "2026-11-01", "2026-12-15")
+
+    def test_close_baostock_logs_out_once(self) -> None:
+        import sys
+        fake = _FakeBaostock()
+        with mock.patch.dict(sys.modules, {"baostock": fake}):
+            kline.fetch_baostock("600519", "2026-11-01", "2026-12-15")
+            kline.close_baostock()
+            kline.close_baostock()  # 幂等
+        self.assertEqual(fake.logouts, 1)
+        self.assertFalse(kline._BS_STATE["logged_in"])
+
+
+class TestPrefetch(unittest.TestCase):
+    def test_dedupe_truncate_and_count(self) -> None:
+        calls = []
+
+        def fake_update(code, source="auto", lookback_days=400):
+            calls.append(code)
+            return 5 if code != "000001" else 0
+
+        with mock.patch.object(kline, "update_kline", side_effect=fake_update), \
+             mock.patch.object(kline, "load_kline", return_value=[]):
+            res = kline.prefetch(["600519", "600519", "000001", "300750", "abc", "123"], limit=2)
+        self.assertEqual(calls, ["600519", "000001"])  # 去重 + 过滤非法 + 截断
+        self.assertEqual(res["requested"], 2)
+        self.assertEqual(res["ok"], 1)          # 600519 有更新
+        self.assertEqual(res["rows"], 5)
+        self.assertEqual([f["code"] for f in res["failed"]], ["000001"])
+        self.assertTrue(res["truncated"])
+
+    def test_zero_update_but_cache_exists_counts_ok(self) -> None:
+        with mock.patch.object(kline, "update_kline", return_value=0), \
+             mock.patch.object(kline, "load_kline", return_value=[{"date": "2026-12-15"}]):
+            res = kline.prefetch(["600519"])
+        self.assertEqual(res["ok"], 1)
+        self.assertEqual(res["failed"], [])
+        self.assertEqual(res["rows"], 0)
+
+    def test_limit_clamped(self) -> None:
+        with mock.patch.object(kline, "update_kline", return_value=1):
+            res = kline.prefetch(["600519"], limit=0)  # 0 → 夹到 1
+        self.assertEqual(res["requested"], 1)
+        with mock.patch.object(kline, "update_kline", return_value=1):
+            big = [f"{i:06d}" for i in range(60)]
+            res2 = kline.prefetch(big, limit=999)  # 上限 50
+        self.assertEqual(res2["requested"], 50)
+
+    def test_exception_on_one_code_does_not_abort(self) -> None:
+        def fake_update(code, source="auto", lookback_days=400):
+            if code == "000001":
+                raise RuntimeError("network down")
+            return 3
+
+        with mock.patch.object(kline, "update_kline", side_effect=fake_update):
+            res = kline.prefetch(["600519", "000001", "300750"])
+        self.assertEqual(res["ok"], 2)
+        self.assertEqual(res["rows"], 6)
+        self.assertEqual(len(res["failed"]), 1)
+        self.assertIn("network down", res["failed"][0]["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

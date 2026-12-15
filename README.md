@@ -39,6 +39,10 @@ SignalEngine ──> 涨跌 / 轮询变化 / 成交量突增 / 异动评分
                               ├──> SQLite 快照与异动留痕
                               ├──> Web UI / JSON API
                               └──> 可选 AI 结构化解释
+
+（可选增强，延迟加载）
+AKShare / Baostock ──> kline.py（日线入 SQLite daily_kline）
+                          └──> indicators.py（指标 + 图表序列）──> scoring.py（综合分）
 ```
 
 ## 快速开始
@@ -80,6 +84,10 @@ cp config.example.json config.json
 | `alert_volume_multiplier` | 3.0 | 成交量放大倍数 |
 | `alert_cooldown_minutes` | 15 | 同类异动冷却时间 |
 | `watchlist` | 5 只示例股 | 自选股监控列表 |
+| `indicator_cache_seconds` | 60 | `/api/indicators` 内存缓存秒数，0 表示不缓存 |
+| `kline_prefetch_on_start` | false | 启动时是否预取自选股日线 |
+| `kline_prefetch_limit` | 30 | 单次预取最多几只（上限 50） |
+| `kline_prefetch_source` | auto | 预取数据源：`auto` / `akshare` / `baostock` |
 
 ## 可选 AI 复核
 
@@ -110,7 +118,8 @@ AI 只接收页面给出的结构化行情字段，不读取新闻或公告原�
 | POST | `/api/alerts/clear` | 清空页面提醒 |
 | GET | `/api/search?q=代码或名称` | 搜索股票池 |
 | GET | `/api/ai/explain?code=600519` | 生成异动解释与风险复核 |
-| GET | `/api/indicators?code=600519` | 个股日线技术指标 + 综合评分（可选 `offline=1` 只读缓存、`refresh=1` 强制更新） |
+| GET | `/api/indicators?code=600519` | 个股日线技术指标 + 综合评分 + 图表序列（可选 `offline=1` 只读缓存、`refresh=1` 强制更新） |
+| POST | `/api/kline/prefetch` | 批量预取日线（`{"codes":[...],"limit":30}`，不传 codes 默认自选股） |
 
 ## 技术指标（可选增强）
 
@@ -120,6 +129,8 @@ AI 只接收页面给出的结构化行情字段，不读取新闻或公告原�
 - 指标：MA5/10/20、EMA12/26、MACD、RSI6/12/24、KDJ、BOLL(20,2)、量比；每个指标标注最少所需 K 线根数与计算口径，数据不足时返回 `null` 不硬算；只用截至最新一根 K 线的数据，无未来函数
 - 依赖：`pandas` 与技术指标功能强相关，`akshare`/`baostock` 为延迟导入的可选数据源——**未安装时主程序照常运行**，指标查询自动降级到本地缓存并提示
 - 免费数据源可能被临时限流（东财 push2 接口约 5 分钟恢复），命中时自动降级到缓存，不阻塞主流程
+- 图表：`/api/indicators` 同时返回 `chart`（尾部 90 根的收盘 / MA20 / BOLL 上下轨序列），页面用**纯 SVG**画迷你走势图，无任何前端依赖；图上最后一点与指标表数值同口径（实测 MA20 与 BOLL 完全对齐）
+- 性能：指标接口内存缓存 `indicator_cache_seconds`（默认 60 秒，`refresh=1` 强制穿透，同代码并发请求只算一次，失败不缓存）；Baostock 复用登录会话（首次含登录约 5.5 秒，之后每只约 1.5 秒）；支持批量预取 `POST /api/kline/prefetch` 或页面"预取自选股K线"按钮，也可用 `kline_prefetch_on_start` 启动时自动预热自选股
 - 只输出客观技术数值，不给买卖点、目标价或收益承诺
 
 ## 综合评分（技术面维度）
@@ -157,7 +168,7 @@ python -m unittest discover -s tests -v
 
 仓库自带 GitHub Actions（`.github/workflows/tests.yml`），每次 push 在 Python 3.10 / 3.12 下自动跑全量测试。
 
-覆盖市场状态与法定节假日识别（2025–2027，经官方通知核验）、代码规范化、异动评分与冷却去重、行情行解析、批次失败上报、数据库清理、前端提示渲染、历史K线清洗与缓存降级（`kline`）、技术指标数值与边界（`indicators`）、综合评分分档与缺维折算（`scoring`）、`/api/indicators` 路由结构与降级。测试用临时数据库隔离与 mock 数据源，不触碰真实数据、不打网络。
+覆盖市场状态与法定节假日识别（2025–2027，经官方通知核验）、代码规范化、异动评分与冷却去重、行情行解析、批次失败上报、数据库清理、前端提示渲染、历史K线清洗与缓存降级（`kline`）、Baostock 会话复用与批量预取（`kline`）、技术指标数值与边界（`indicators`）、图表序列与指标同口径（`chart_series`）、综合评分分档与缺维折算（`scoring`）、`/api/indicators` 路由结构/降级/缓存与失效。测试用临时数据库隔离与 mock 数据源，不触碰真实数据、不打网络。
 
 ## 交易日历
 
