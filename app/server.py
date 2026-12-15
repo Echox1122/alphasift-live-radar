@@ -43,6 +43,7 @@ state: dict[str, Any] = {
     "quote_count": 0,
     "last_error": None,
     "partial_failures": 0,
+    "tech_coverage": {},
     "top_signals": [],
     "watchlist": [],
     "alerts": [],
@@ -131,6 +132,12 @@ def scan_once(force: bool = False) -> None:
             trading=is_trading(),
             ts=ts,
         )
+        # 候选池叠加技术面分并重排（只读本地 K 线缓存，零网络等待；失败不影响主流程）
+        try:
+            from . import market_tech  # 延迟导入（依赖 pandas 计算指标）
+            tech_coverage = market_tech.annotate(signals, cfg)
+        except Exception as exc:  # noqa: BLE001
+            tech_coverage = {"enabled": False, "error": str(exc), "note": "技术面叠加不可用，排名仅按异动分"}
         store.save_snapshot(ts, quotes)
         for alert in alerts:
             store.save_alert(alert)
@@ -147,6 +154,7 @@ def scan_once(force: bool = False) -> None:
                     "quote_count": len(quotes),
                     "last_error": None,
                     "partial_failures": 0,
+                    "tech_coverage": tech_coverage,
                     "top_signals": signals[: int(cfg.get("top_signals", 30))],
                     "watchlist": [
                         next((s for s in signals if s["code"] == code), {"code": code, "name": universe_snapshot.get(code, {}).get("name", "")})
@@ -208,6 +216,35 @@ def prefetch_watchlist() -> dict[str, Any] | None:
         with lock:
             state["last_error"] = f"K线预取失败：{exc}"
         return None
+
+
+_AUTOFILL_TRIED: set[str] = set()
+
+
+def autofill_loop() -> None:
+    """后台渐进补数据：把异动候选里缺日线的票按小批量补齐，逐步提高技术面覆盖。
+
+    默认关闭（kline_autofill_enabled=false）；开启后每轮只补 kline_autofill_batch 只，
+    同一只在一个进程生命周期内只尝试一次，避免对无效代码反复打数据源。
+    """
+    while not stop_event.wait(max(5, int(config.get("kline_autofill_interval_seconds", 30)))):
+        if not config.get("kline_autofill_enabled", False):
+            continue
+        if not is_trading() and not config.get("scan_outside_hours"):
+            continue
+        with lock:
+            top_n = int(config.get("scan_tech_top_n", 60))
+            batch_n = max(1, int(config.get("kline_autofill_batch", 3)))
+            pending = [s["code"] for s in latest_signals[:top_n]
+                       if not s.get("technical") and s["code"] not in _AUTOFILL_TRIED][:batch_n]
+        if not pending:
+            continue
+        _AUTOFILL_TRIED.update(pending)
+        try:
+            from . import kline
+            kline.prefetch(pending, limit=len(pending))
+        except Exception:  # noqa: BLE001 - 补数据失败不影响主流程
+            pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -398,6 +435,8 @@ def main() -> None:
     worker.start()
     if config.get("kline_prefetch_on_start"):
         threading.Thread(target=prefetch_watchlist, name="kline-prefetch", daemon=True).start()
+    if config.get("kline_autofill_enabled"):
+        threading.Thread(target=autofill_loop, name="kline-autofill", daemon=True).start()
     print(f"AlphaSift Live Radar started: http://{HOST}:{PORT}/")
     print(f"Config: {BASE_DIR / 'config.json'}")
     try:

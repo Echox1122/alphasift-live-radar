@@ -193,6 +193,32 @@ def technical_score(tech: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def composite_of(alert_score: float | int | None, tech_score: float | int | None) -> dict[str, Any]:
+    """已知两侧分数时直接合成综合分（不再重复算技术分，供扫描主链路使用）。
+
+    返回 {composite, level, weights_used, note}；两侧都缺时 composite/level 为 None。
+    """
+    alert = _num(alert_score)
+    tech_s = _num(tech_score)
+    weights = {"alert": WEIGHT_ALERT, "technical": WEIGHT_TECH}
+    if alert is None and tech_s is None:
+        return {"composite": None, "level": None, "weights_used": weights, "note": "数据不足，无法给出综合分"}
+    if alert is None:
+        composite = round(tech_s, 1)
+        used = {"alert": 0.0, "technical": 1.0}
+        note = "缺少盘中异动分，仅展示技术面分"
+    elif tech_s is None:
+        composite = round(alert, 1)
+        used = {"alert": 1.0, "technical": 0.0}
+        note = "未覆盖日线技术面分，仅展示盘中异动分"
+    else:
+        composite = round(WEIGHT_ALERT * alert + WEIGHT_TECH * tech_s, 1)
+        used = weights
+        note = f"综合分 = {WEIGHT_ALERT}×异动 {alert:.1f} + {WEIGHT_TECH}×技术面 {tech_s:.1f}"
+    level = next(label for threshold, label in LEVELS if composite >= threshold)
+    return {"composite": composite, "level": level, "weights_used": used, "note": note}
+
+
 def evaluate(alert_score: float | int | None, tech: dict[str, Any] | None) -> dict[str, Any]:
     """合成综合分：异动分（盘中量价）+ 技术面分（日线）。
 
@@ -201,33 +227,15 @@ def evaluate(alert_score: float | int | None, tech: dict[str, Any] | None) -> di
     alert = _num(alert_score)
     tech_res = technical_score(tech)
     tech_s = tech_res["score"]
-    weights = {"alert": WEIGHT_ALERT, "technical": WEIGHT_TECH}
-    if alert is None and tech_s is None:
-        return {
-            "composite": None, "level": None, "alert": None, "technical": None,
-            "weights": weights, "technical_parts": tech_res["parts"], "note": "数据不足，无法给出综合分",
-        }
-    if alert is None:
-        composite = round(tech_s, 1)
-        used = {"alert": 0.0, "technical": 1.0}
-        note = "缺少盘中异动分，仅展示技术面分"
-    elif tech_s is None:
-        composite = round(alert, 1)
-        used = {"alert": 1.0, "technical": 0.0}
-        note = "K线不足未计算技术面分，仅展示盘中异动分"
-    else:
-        composite = round(WEIGHT_ALERT * alert + WEIGHT_TECH * tech_s, 1)
-        used = weights
-        note = f"综合分 = {WEIGHT_ALERT}×异动 {alert:.1f} + {WEIGHT_TECH}×技术面 {tech_s:.1f}"
-    level = next(label for threshold, label in LEVELS if composite >= threshold)
+    base = composite_of(alert, tech_s)
     return {
-        "composite": composite,
-        "level": level,
+        "composite": base["composite"],
+        "level": base["level"],
         "alert": None if alert is None else round(alert, 1),
         "technical": tech_s,
         "technical_level": tech_res["level"],
-        "weights_used": used,
+        "weights_used": base["weights_used"],
         "technical_parts": tech_res["parts"],
         "missing": tech_res["missing"],
-        "note": note + "；仅为数值强弱描述，不构成投资建议",
+        "note": base["note"] + "；仅为数值强弱描述，不构成投资建议",
     }

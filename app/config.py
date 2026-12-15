@@ -32,6 +32,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "kline_prefetch_on_start": False,  # 启动时是否预取自选股日线
     "kline_prefetch_limit": 30,        # 单次预取最多几只
     "kline_prefetch_source": "auto",   # 预取数据源：auto / akshare / baostock
+    "scan_tech_enabled": True,         # 扫描时给候选池叠加技术面分与综合分
+    "scan_tech_top_n": 60,             # 候选池大小（异动分前 N 只 + 自选股）
+    "kline_autofill_enabled": False,   # 后台渐进补候选池日线（默认关闭）
+    "kline_autofill_batch": 3,         # 每轮补几只
+    "kline_autofill_interval_seconds": 30,  # 每轮间隔（最小 5 秒）
 }
 
 

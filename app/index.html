@@ -44,9 +44,10 @@
 
   <div class="card">
     <h2 class="section-title">全市场异动榜</h2>
+    <div class="muted" id="techCoverage" style="margin-bottom:8px"></div>
     <div style="overflow-x:auto"><table>
-      <thead><tr><th>#</th><th>名称/代码</th><th>行业</th><th>现价</th><th>当日涨跌</th><th>本轮变化</th><th>成交放大</th><th>成交额(万)</th><th>评分</th><th>触发原因</th><th>操作</th></tr></thead>
-      <tbody id="signalRows"><tr><td colspan="11" class="empty">正在加载全市场异动榜…</td></tr></tbody>
+      <thead><tr><th>#</th><th>名称/代码</th><th>行业</th><th>现价</th><th>当日涨跌</th><th>本轮变化</th><th>成交放大</th><th>成交额(万)</th><th>评分</th><th>技术面</th><th>综合分</th><th>触发原因</th><th>操作</th></tr></thead>
+      <tbody id="signalRows"><tr><td colspan="13" class="empty">正在加载全市场异动榜…</td></tr></tbody>
     </table></div>
     <div class="ai-box" id="aiBox"></div>
   </div>
@@ -54,8 +55,8 @@
   <div class="card">
     <h2 class="section-title">自选股监控</h2>
     <div style="overflow-x:auto"><table>
-      <thead><tr><th>代码</th><th>名称</th><th>现价</th><th>当日涨跌</th><th>本轮变化</th><th>评分</th></tr></thead>
-      <tbody id="watchRows"><tr><td colspan="6" class="empty">暂无自选股行情</td></tr></tbody>
+      <thead><tr><th>代码</th><th>名称</th><th>现价</th><th>当日涨跌</th><th>本轮变化</th><th>评分</th><th>综合分</th></tr></thead>
+      <tbody id="watchRows"><tr><td colspan="7" class="empty">暂无自选股行情</td></tr></tbody>
     </table></div>
   </div>
 
@@ -117,21 +118,32 @@
     $("alertCount").textContent=(d.alerts||[]).length;
     $("errorText").textContent=d.last_error||"";
 
+    const tc=d.tech_coverage||{};
+    $("techCoverage").textContent = tc.enabled===false
+      ? ("技术面叠加："+(tc.note||"未启用")+"（"+(tc.error||"已关闭")+"）")
+      : (tc.total ? `技术面覆盖：候选 ${tc.candidates||0} 只中 ${tc.covered||0} 只有日线缓存并计入综合分，其余按异动分排序` : "");
     const rows=(d.top_signals||[]).map((s,i)=>{
       const sev=s.severity==="高"?"high":(s.severity==="中"?"mid":"");
+      const cl=s.composite_level||"", csev=(cl==="强"||cl==="偏强")?"high":(cl==="中性"?"mid":"");
+      const techCell=s.technical
+        ? `<span title="${esc(s.technical.brief||"")} · 截至${esc(s.technical.as_of||"--")}">${num(s.technical.score,1)}<span class="muted"> ${esc(s.technical.level||"")}</span></span>`
+        : '<span class="muted" title="无本地日线缓存，可预取或开启后台补数据">未覆盖</span>';
       return `<tr>
         <td>${i+1}</td><td><strong>${esc(s.name)}</strong><br><span class="muted">${esc(s.code)}</span></td>
         <td>${esc(s.industry||"--")}</td><td class="${cls(s.change_pct)}">${num(s.price)}</td>
         <td class="${cls(s.change_pct)}">${signed(s.change_pct)}%</td><td class="${cls(s.poll_change_pct)}">${signed(s.poll_change_pct)}%</td>
         <td>${num(s.volume_ratio,1)}x</td><td>${num(s.amount_wan,0)}</td>
-        <td><span class="tag ${sev}">${num(s.score,1)}</span></td><td>${esc((s.reasons||[]).join("；")||"--")}</td>
+        <td><span class="tag ${sev}">${num(s.score,1)}</span></td>
+        <td>${techCell}</td>
+        <td><span class="tag ${csev}" title="${esc(cl)}">${num(s.composite,1)}</span></td>
+        <td>${esc((s.reasons||[]).join("；")||"--")}</td>
         <td><button class="small secondary" onclick="explain('${esc(s.code)}')">AI复核</button></td>
       </tr>`;
     }).join("");
-    $("signalRows").innerHTML=rows||'<tr><td colspan="11" class="empty">当前没有达到展示条件的异动</td></tr>';
+    $("signalRows").innerHTML=rows||'<tr><td colspan="13" class="empty">当前没有达到展示条件的异动</td></tr>';
 
-    const watch=(d.watchlist||[]).map(s=>`<tr><td>${esc(s.code)}</td><td>${esc(s.name||"--")}</td><td class="${cls(s.change_pct)}">${num(s.price)}</td><td class="${cls(s.change_pct)}">${signed(s.change_pct)}%</td><td class="${cls(s.poll_change_pct)}">${signed(s.poll_change_pct)}%</td><td>${num(s.score,1)}</td></tr>`).join("");
-    $("watchRows").innerHTML=watch||'<tr><td colspan="6" class="empty">暂无自选股行情</td></tr>';
+    const watch=(d.watchlist||[]).map(s=>`<tr><td>${esc(s.code)}</td><td>${esc(s.name||"--")}</td><td class="${cls(s.change_pct)}">${num(s.price)}</td><td class="${cls(s.change_pct)}">${signed(s.change_pct)}%</td><td class="${cls(s.poll_change_pct)}">${signed(s.poll_change_pct)}%</td><td>${num(s.score,1)}</td><td>${s.composite==null?"--":num(s.composite,1)}</td></tr>`).join("");
+    $("watchRows").innerHTML=watch||'<tr><td colspan="7" class="empty">暂无自选股行情</td></tr>';
 
     const alerts=(d.alerts||[]).slice(0,80).map(a=>`<div class="alert"><span class="time">${esc(a.ts)}</span><strong>${esc(a.name)}（${esc(a.code)}）</strong> · ${esc(a.type)}：${esc(a.message)}</div>`).join("");
     $("alertList").innerHTML=alerts||'<div class="empty">暂无提醒</div>';

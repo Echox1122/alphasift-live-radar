@@ -145,6 +145,34 @@ class TestEvaluate(unittest.TestCase):
         self.assertEqual(labels, ["强", "偏强", "中性", "偏弱", "弱"])
 
 
+class TestCompositeOf(unittest.TestCase):
+    def test_both_scores(self) -> None:
+        out = scoring.composite_of(80.0, 90.0)
+        self.assertEqual(out["composite"], 84.0)  # 0.6*80 + 0.4*90
+        self.assertEqual(out["level"], "强")
+        self.assertEqual(out["weights_used"], {"alert": 0.6, "technical": 0.4})
+
+    def test_only_alert(self) -> None:
+        out = scoring.composite_of(70.0, None)
+        self.assertEqual(out["composite"], 70.0)
+        self.assertEqual(out["weights_used"]["technical"], 0.0)
+        self.assertIn("仅展示盘中异动分", out["note"])
+
+    def test_only_tech(self) -> None:
+        out = scoring.composite_of(None, 55.0)
+        self.assertEqual(out["composite"], 55.0)
+        self.assertEqual(out["weights_used"]["alert"], 0.0)
+
+    def test_both_missing(self) -> None:
+        out = scoring.composite_of(None, None)
+        self.assertIsNone(out["composite"])
+        self.assertIsNone(out["level"])
+
+    def test_nan_treated_as_missing(self) -> None:
+        out = scoring.composite_of(float("nan"), 60.0)
+        self.assertEqual(out["composite"], 60.0)
+
+
 class TestWeightsConfig(unittest.TestCase):
     def test_weights_sum_to_one(self) -> None:
         self.assertAlmostEqual(scoring.WEIGHT_ALERT + scoring.WEIGHT_TECH, 1.0, places=6)

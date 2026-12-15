@@ -23,5 +23,10 @@
   "indicator_cache_seconds": 60,
   "kline_prefetch_on_start": false,
   "kline_prefetch_limit": 30,
-  "kline_prefetch_source": "auto"
+  "kline_prefetch_source": "auto",
+  "scan_tech_enabled": true,
+  "scan_tech_top_n": 60,
+  "kline_autofill_enabled": false,
+  "kline_autofill_batch": 3,
+  "kline_autofill_interval_seconds": 30
 }
