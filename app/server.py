@@ -125,11 +125,12 @@ def scan_once(force: bool = False) -> None:
             errors_out=fetch_errors,
         )
         ts = now_text()
+        trading_now = is_trading()
         signals, alerts = engine.update(
             quotes,
             universe_snapshot,
             cfg,
-            trading=is_trading(),
+            trading=trading_now,
             ts=ts,
         )
         # 候选池叠加技术面分并重排（只读本地 K 线缓存，零网络等待；失败不影响主流程）
@@ -141,6 +142,21 @@ def scan_once(force: bool = False) -> None:
         store.save_snapshot(ts, quotes)
         for alert in alerts:
             store.save_alert(alert)
+
+        # 真实盘中评分留痕：只在交易时段写，每个交易日每只保留当日最后一轮扫描（UPSERT 覆盖）。
+        # 非交易时段不写，避免用盘后静默行情把收盘前那一刻的分数冲掉。
+        archive_rows = 0
+        archive_error = ""
+        if trading_now and bool(cfg.get("scan_archive_enabled", True)):
+            try:
+                archive_rows = store.save_scan_archive(ts[:10], ts, signals)
+            except Exception as exc:  # noqa: BLE001 - 留痕失败不能拖垮扫描主流程
+                archive_error = str(exc)
+        archive_state = state.get("archive")
+        if archive_rows:
+            archive_state = {"date": ts[:10], "rows": archive_rows, "updated_at": ts, "error": None}
+        elif archive_error:
+            archive_state = {"date": ts[:10], "rows": 0, "updated_at": ts, "error": archive_error}
 
         with lock:
             latest_quotes = quotes
@@ -155,6 +171,7 @@ def scan_once(force: bool = False) -> None:
                     "last_error": None,
                     "partial_failures": 0,
                     "tech_coverage": tech_coverage,
+                    "archive": archive_state,
                     "top_signals": signals[: int(cfg.get("top_signals", 30))],
                     "watchlist": [
                         next((s for s in signals if s["code"] == code), {"code": code, "name": universe_snapshot.get(code, {}).get("name", "")})
@@ -171,6 +188,10 @@ def scan_once(force: bool = False) -> None:
         global last_prune
         if time.time() - last_prune > 3600:
             store.prune(7)
+            try:
+                store.prune_scan_archive(int(cfg.get("scan_archive_keep_days", 400)))
+            except Exception:
+                pass
             try:
                 from . import kline  # 延迟导入：未装可选依赖时不影响主流程
                 kline.prune_kline(400)

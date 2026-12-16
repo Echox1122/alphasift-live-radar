@@ -28,5 +28,7 @@
   "scan_tech_top_n": 60,
   "kline_autofill_enabled": false,
   "kline_autofill_batch": 3,
-  "kline_autofill_interval_seconds": 30
+  "kline_autofill_interval_seconds": 30,
+  "scan_archive_enabled": true,
+  "scan_archive_keep_days": 400
 }

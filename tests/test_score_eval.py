@@ -242,5 +242,104 @@ class TestRunAndReport(unittest.TestCase):
         self.assertEqual(payload["params"]["panel_start"], "2025-01-05")
 
 
+class TestArchiveEval(unittest.TestCase):
+    """--source archive：用真实盘中留痕（scan_archive）建面板与统计。"""
+
+    def _fixture(self, n_codes: int = 6, n_days: int = 45):
+        dates = [(date(2026, 1, 1) + timedelta(days=i)).isoformat() for i in range(n_days)]
+        kline_table: dict[str, list[dict]] = {}
+        archive: list[dict] = []
+        for k in range(n_codes):
+            code = f"{600000 + k:06d}"
+            rows = []
+            for i, d in enumerate(dates):
+                px = 10.0 + 0.1 * i + k
+                rows.append({"code": code, "date": d, "open": px, "high": px * 1.01, "low": px * 0.99,
+                             "close": px, "volume": 1000, "amount": px * 100})
+                score = float((k + 1) * 10 + (i % 5))
+                archive.append({"date": d, "code": code, "name": code, "updated_at": d + " 14:55:00",
+                                "price": px, "change_pct": 0.5, "alert": score, "technical": None,
+                                "tech_as_of": None, "composite": score, "level": "中性"})
+            kline_table[code] = rows
+        return dates, kline_table, archive
+
+    def test_panel_columns_and_forward_return(self) -> None:
+        dates, kline_table, archive = self._fixture()
+        with mock.patch.object(score_eval.store, "load_scan_archive", return_value=archive), \
+             mock.patch.object(kline, "load_kline", side_effect=fake_loader(kline_table)):
+            panel, meta = score_eval.build_archive_panel(horizons=(1, 3))
+        self.assertEqual(meta["source"], "archive")
+        self.assertEqual(meta["codes"], 6)
+        self.assertEqual(meta["rows"], 6 * len(dates))
+        for col in ("tech", "alert", "composite", "fwd1", "fwd3", "updated_at", "close"):
+            self.assertIn(col, panel.columns)
+        first = panel[(panel["code"] == "600000") & (panel["date"] == dates[0])].iloc[0]
+        self.assertAlmostEqual(first["fwd1"], (10.1 / 10.0 - 1) * 100, places=6)
+        self.assertAlmostEqual(first["fwd3"], (10.3 / 10.0 - 1) * 100, places=6)
+        last = panel[(panel["code"] == "600000") & (panel["date"] == dates[-1])].iloc[0]
+        self.assertTrue(math.isnan(last["fwd1"]))   # 最后一天没有未来收益
+
+    def test_min_time_filters_and_unknown_dates_skipped(self) -> None:
+        dates, kline_table, archive = self._fixture(n_days=5)
+        # 一条早盘留痕（应被 14:30 过滤掉），一条日线里不存在的日期（应跳过）
+        early = dict(archive[0], updated_at=dates[0] + " 10:05:00")
+        ghost = dict(archive[1], date="2025-12-31")
+        archive = [early, ghost] + archive[1:]
+        with mock.patch.object(score_eval.store, "load_scan_archive", return_value=archive), \
+             mock.patch.object(kline, "load_kline", side_effect=fake_loader(kline_table)):
+            panel, meta = score_eval.build_archive_panel(horizons=(1,), min_time="14:30:00")
+        self.assertEqual(meta["rows"], 6 * 5 - 1)   # 早盘那条被过滤；幽灵日期在日线里不存在，跳过
+        self.assertNotIn(dates[0], set(panel[(panel["code"] == "600000")]["date"]))
+        with mock.patch.object(score_eval.store, "load_scan_archive", return_value=archive), \
+             mock.patch.object(kline, "load_kline", side_effect=fake_loader(kline_table)):
+            panel_all, meta_all = score_eval.build_archive_panel(horizons=(1,), min_time="")
+        self.assertEqual(meta_all["rows"], 6 * 5)   # 放开时间过滤后早盘那条回来，幽灵日期仍跳过
+
+    def test_empty_archive(self) -> None:
+        with mock.patch.object(score_eval.store, "load_scan_archive", return_value=[]):
+            panel, meta = score_eval.build_archive_panel()
+        self.assertTrue(panel.empty)
+        self.assertEqual(meta["source"], "archive")
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(score_eval.store, "load_scan_archive", return_value=[]), \
+             contextlib.redirect_stdout(buf):
+            code = score_eval.main(["--source", "archive", "--out", tmp])
+        self.assertEqual(code, 1)
+        self.assertIn("盘中留痕", buf.getvalue())
+
+    def test_main_archive_writes_json_and_report(self) -> None:
+        dates, kline_table, archive = self._fixture(n_days=40)
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(score_eval.store, "load_scan_archive", return_value=archive), \
+             mock.patch.object(kline, "load_kline", side_effect=fake_loader(kline_table)), \
+             contextlib.redirect_stdout(buf):
+            code = score_eval.main(["--source", "archive", "--horizons", "1,3", "--min-codes", "3", "--out", tmp])
+            self.assertEqual(code, 0)
+            payload = json.loads(next(Path(tmp).glob("score_eval_*.json")).read_text(encoding="utf-8"))
+        text = buf.getvalue()
+        self.assertIn("盘中综合分", text)
+        self.assertIn("盘中异动分", text)
+        self.assertEqual(payload["params"]["source"], "archive")
+        self.assertEqual(payload["params"]["archive_min_time"], "14:30:00")
+        self.assertEqual(payload["meta"]["source"], "archive")
+        cols = {item["col"] for item in payload["result"]["ic"]}
+        self.assertEqual(cols, {"composite", "alert", "tech"})
+        self.assertIn("composite|h1", payload["result"]["tables"])
+        self.assertNotIn("proxy_alert|h1", payload["result"]["tables"])
+
+    def test_main_kline_still_default_source(self) -> None:
+        table = {"600000": rows(80, 0.05)}
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(kline, "load_kline", side_effect=fake_loader({"600000": table["600000"]})), \
+             contextlib.redirect_stdout(io.StringIO()):
+            code = score_eval.main(["--codes", "600000", "--min-bars", "40", "--horizons", "1", "--out", tmp])
+            payload = json.loads(next(Path(tmp).glob("score_eval_*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["params"]["source"], "kline")
+        self.assertIsNone(payload["params"]["archive_min_time"])
+
+
 if __name__ == "__main__":
     unittest.main()

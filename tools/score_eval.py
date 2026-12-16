@@ -4,6 +4,8 @@
     python tools/score_eval.py                          # 用本地所有 >=60 根日线的股票
     python tools/score_eval.py --min-bars 80 --start 2025-06-01 --horizons 1,3,5
     python tools/score_eval.py --codes 600519,000001 --out data/eval
+    python tools/score_eval.py --split year --panel-start 2024-01-01
+    python tools/score_eval.py --source archive         # 用 scan_archive 真实盘中留痕检验线上评分
 
 输出：终端表格 + data/eval/score_eval_<时间戳>.json（便于留档对比）。
 口径与局限（每次运行都会打印）：
@@ -26,11 +28,21 @@ if __package__ in (None, ""):
 
 import pandas as pd  # noqa: E402
 
-from app import kline, score_check, score_history  # noqa: E402
+from app import kline, score_check, score_history, store  # noqa: E402
 from app.config import DATA_DIR  # noqa: E402
 
 SCORE_COLS = ["tech", "composite", "proxy_alert"]
 DIM_COLS = ["d_ma", "d_macd", "d_rsi", "d_boll", "d_volume"]
+# 盘中留痕（scan_archive）里保存的是真实异动分/技术面分/综合分，字段名与日线代理口径区分开
+ARCHIVE_COLS = ["composite", "alert", "tech"]
+ARCHIVE_NAMES = {"composite": "盘中综合分", "alert": "盘中异动分(真实alert_score)", "tech": "盘中技术面分"}
+ARCHIVE_LIMITS = """\
+口径与局限（盘中留痕）：
+1. 分数来自交易时段最后一轮真实扫描（updated_at 晚于 --archive-min-time 才纳入，默认 14:30:00，避免盘中早段分数混入）；
+2. 前向收益用留痕当日的日线收盘为基准、该股自身第 t+h 个交易日收盘为终点，留痕时点距收盘仍有几分钟到半小时的尾盘波动差；
+3. 技术面分只覆盖扫描候选池（异动分前 N 只 + 自选股），未覆盖的股票 composite 退回异动分，archive 里 technical 为空；
+4. 未计交易成本、涨跌停无法成交、流动性冲击，样本天数少时 IC 置信区间很宽；
+5. 以上均为统计描述，不构成策略有效性的结论，更不构成任何买卖建议。"""
 
 LIMITS = """\
 口径与局限：
@@ -99,19 +111,83 @@ def build_panel(
     return panel, meta
 
 
-def run(panel: pd.DataFrame, horizons: tuple[int, ...], min_codes: int) -> dict[str, Any]:
+def run(panel: pd.DataFrame, horizons: tuple[int, ...], min_codes: int,
+        cols: list[str] | None = None, dim_cols: list[str] | None = None) -> dict[str, Any]:
     """产出全部统计：分档表 + 横截面 Rank IC（分数列 + 单维度列）。"""
+    cols = SCORE_COLS if cols is None else list(cols)
+    dim_cols = DIM_COLS if dim_cols is None else list(dim_cols)
     tables: dict[str, list[dict[str, Any]]] = {}
     ics: list[dict[str, Any]] = []
-    for col in SCORE_COLS:
+    for col in cols:
         for h in horizons:
             tables[f"{col}|h{h}"] = score_check.level_table(panel, col, h)
-    for col in SCORE_COLS + DIM_COLS:
+    for col in cols + dim_cols:
         for h in horizons:
             res = score_check.rank_ic(panel, col, h, min_codes=min_codes)
             res["col"] = col
             ics.append(res)
     return {"tables": tables, "ic": ics}
+
+
+def build_archive_panel(*, horizons: tuple[int, ...] = (1, 3, 5), start: str = "",
+                        min_time: str = "14:30:00", limit_dates: int = 0) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """把 scan_archive（真实盘中评分留痕）拼成检验面板，前向收益由本地日线计算。
+
+    min_time：只纳入 updated_at 时间 >= 该值的留痕（默认 14:30:00），保证每只用的是接近收盘的
+    最后一轮分数；留痕当日若在本地日线里没有对应行（例如当天日线还没回填），该行自然跳过。
+    """
+    rows = store.load_scan_archive(start=start, limit_dates=limit_dates)
+    if min_time:
+        rows = [r for r in rows if str(r.get("updated_at") or "")[11:19] >= min_time]
+    empty_meta = {"codes": 0, "rows": 0, "start": None, "end": None, "used_codes": [], "source": "archive"}
+    if not rows:
+        return pd.DataFrame(), empty_meta
+    by_code: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        by_code.setdefault(str(r["code"]), []).append(r)
+    frames: list[pd.DataFrame] = []
+    used: list[str] = []
+    for code, items in sorted(by_code.items()):
+        krows = kline.load_kline(code)
+        if not krows:
+            continue
+        dates = [str(k["date"]) for k in krows]
+        pos = {d: i for i, d in enumerate(dates)}
+        closes = pd.to_numeric(pd.Series([k.get("close") for k in krows]), errors="coerce")
+        recs: list[dict[str, Any]] = []
+        for r in items:
+            day = str(r["date"])
+            i = pos.get(day)
+            if i is None:
+                continue
+            base = float(closes.iloc[i])
+            if not base or base != base:
+                continue
+            rec: dict[str, Any] = {
+                "date": day, "code": code, "close": base,
+                "tech": r.get("technical"), "alert": r.get("alert"), "composite": r.get("composite"),
+                "level": r.get("level"), "updated_at": r.get("updated_at"),
+            }
+            for h in horizons:
+                j = i + int(h)
+                end = float(closes.iloc[j]) if j < len(dates) else float("nan")
+                rec[f"fwd{int(h)}"] = (end / base - 1.0) * 100.0 if end == end else float("nan")
+            recs.append(rec)
+        if recs:
+            used.append(code)
+            frames.append(pd.DataFrame(recs))
+    if not frames:
+        return pd.DataFrame(), empty_meta
+    panel = pd.concat(frames, ignore_index=True)
+    if start:
+        panel = panel[panel["date"] >= start].reset_index(drop=True)
+    meta = {
+        "codes": len(used), "rows": int(len(panel)),
+        "start": str(panel["date"].min()) if len(panel) else None,
+        "end": str(panel["date"].max()) if len(panel) else None,
+        "used_codes": used, "source": "archive", "min_time": min_time,
+    }
+    return panel, meta
 
 
 def _regime_series(panel: pd.DataFrame, window: int = 60) -> pd.Series:
@@ -208,14 +284,17 @@ def print_summary(summary: list[dict[str, Any]], horizons: tuple[int, ...] = (1,
 
 
 def print_report(result: dict[str, Any], meta: dict[str, Any], panel: pd.DataFrame,
-                 horizons: tuple[int, ...], compact: bool = False) -> None:
+                 horizons: tuple[int, ...], compact: bool = False,
+                 cols: list[str] | None = None, names: dict[str, str] | None = None,
+                 limits: str = LIMITS) -> None:
     """compact=True 用于分段模式：每个区间只打综合分分档表 + IC 全表，避免刷屏。"""
+    cols = SCORE_COLS if cols is None else list(cols)
+    names = names or {"tech": "技术面分", "composite": "综合分(代理异动)", "proxy_alert": "日线代理异动分"}
     print(f"样本：{meta['codes']} 只股票，{meta['rows']} 行（{meta['start']} ~ {meta['end']}）")
-    valid = {c: int(panel[c].notna().sum()) for c in SCORE_COLS if c in panel.columns}
+    valid = {c: int(panel[c].notna().sum()) for c in cols if c in panel.columns}
     print("有效打分行数：" + "，".join(f"{k}={v}" for k, v in valid.items()))
 
-    names = {"tech": "技术面分", "composite": "综合分(代理异动)", "proxy_alert": "日线代理异动分"}
-    table_cols = ["composite"] if compact else SCORE_COLS
+    table_cols = ["composite"] if compact else cols
     for col in table_cols:
         for h in horizons:
             table = result["tables"].get(f"{col}|h{h}") or []
@@ -239,7 +318,7 @@ def print_report(result: dict[str, Any], meta: dict[str, Any], panel: pd.DataFra
         print("（有效天数不足，无法计算 IC；可增大样本或降低 --min-codes）")
 
     if not compact:
-        print("\n" + LIMITS)
+        print("\n" + limits)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -257,31 +336,51 @@ def main(argv: list[str] | None = None) -> int:
                         help="--split regime 时判断上行/下行的均线天数（默认 60）")
     parser.add_argument("--panel-start", default="",
                         help="固定标的池：只保留首根日线不晚于该日期的股票，保证各区间横截面一致")
+    parser.add_argument("--source", default="kline", choices=["kline", "archive"],
+                        help="评分来源：kline=日线回溯合成(默认)，archive=scan_archive 真实盘中留痕")
+    parser.add_argument("--archive-min-time", default="14:30:00",
+                        help="--source archive 时只纳入 updated_at 时间不早于该值的留痕（默认 14:30:00，接近收盘）")
+    parser.add_argument("--archive-limit-dates", type=int, default=0,
+                        help="--source archive 时最多取最近 N 个交易日（调试用，0=全部）")
     args = parser.parse_args(argv)
 
     horizons = tuple(int(x) for x in args.horizons.replace("，", ",").split(",") if x.strip())
-    if args.codes:
-        codes = [c.strip().zfill(6) for c in args.codes.replace("，", ",").split(",") if c.strip()]
+    is_archive = args.source == "archive"
+    cols = ARCHIVE_COLS if is_archive else SCORE_COLS
+    dim_cols: list[str] = [] if is_archive else DIM_COLS
+    names = ARCHIVE_NAMES if is_archive else None
+    limits = ARCHIVE_LIMITS if is_archive else LIMITS
+    if is_archive:
+        panel, meta = build_archive_panel(horizons=horizons, start=args.start,
+                                          min_time=args.archive_min_time,
+                                          limit_dates=args.archive_limit_dates)
+        if panel.empty:
+            print("没有可用的盘中留痕样本：确认服务在交易时段跑过（scan_archive_enabled=true）、"
+                  "--archive-min-time 没有过滤掉全部留痕，且留痕当天的日线已在本地 daily_kline 里"
+                  "（当天日线一般收盘后更新K线才有，前向收益也要等之后几天才有）。")
+            return 1
     else:
-        codes = kline.list_codes(min_bars=args.min_bars)
-    if args.limit > 0:
-        codes = codes[: args.limit]
-    if not codes:
-        print("本地没有满足条件的日线数据，请先跑：python tools/backfill.py --universe 100")
-        return 1
-
-    panel, meta = build_panel(codes, min_bars=args.min_bars, start=args.start, horizons=horizons,
-                              panel_start=args.panel_start)
-    if panel.empty:
-        print("没有可用样本（检查 --min-bars / --start / --panel-start）。")
-        return 1
+        if args.codes:
+            codes = [c.strip().zfill(6) for c in args.codes.replace("，", ",").split(",") if c.strip()]
+        else:
+            codes = kline.list_codes(min_bars=args.min_bars)
+        if args.limit > 0:
+            codes = codes[: args.limit]
+        if not codes:
+            print("本地没有满足条件的日线数据，请先跑：python tools/backfill.py --universe 100")
+            return 1
+        panel, meta = build_panel(codes, min_bars=args.min_bars, start=args.start, horizons=horizons,
+                                  panel_start=args.panel_start)
+        if panel.empty:
+            print("没有可用样本（检查 --min-bars / --start / --panel-start）。")
+            return 1
 
     result: dict[str, Any] | None = None
     periods: dict[str, Any] = {}
     summary: list[dict[str, Any]] = []
     if args.split == "none":
-        result = run(panel, horizons, args.min_codes)
-        print_report(result, meta, panel, horizons)
+        result = run(panel, horizons, args.min_codes, cols=cols, dim_cols=dim_cols)
+        print_report(result, meta, panel, horizons, cols=cols, names=names, limits=limits)
     else:
         for label, sub in split_panel(panel, args.split, regime_window=args.regime_window):
             sub_meta = dict(meta)
@@ -289,12 +388,12 @@ def main(argv: list[str] | None = None) -> int:
             sub_meta["start"] = str(sub["date"].min()) if len(sub) else None
             sub_meta["end"] = str(sub["date"].max()) if len(sub) else None
             print("\n" + "=" * 24 + f" 区间 {label}（{sub_meta['start']} ~ {sub_meta['end']}）" + "=" * 24)
-            sub_res = run(sub, horizons, args.min_codes)
-            print_report(sub_res, sub_meta, sub, horizons, compact=True)
+            sub_res = run(sub, horizons, args.min_codes, cols=cols, dim_cols=dim_cols)
+            print_report(sub_res, sub_meta, sub, horizons, compact=True, cols=cols, names=names, limits=limits)
             periods[label] = {"meta": {k: v for k, v in sub_meta.items() if k != "used_codes"}, "result": sub_res}
         summary = summarize(periods, horizons)
         print_summary(summary, horizons)
-        print("\n" + LIMITS)
+        print("\n" + limits)
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -305,7 +404,8 @@ def main(argv: list[str] | None = None) -> int:
         "params": {"min_bars": args.min_bars, "start": args.start, "horizons": list(horizons),
                    "min_codes": args.min_codes, "codes": meta["codes"],
                    "split": args.split, "panel_start": args.panel_start,
-                   "regime_window": args.regime_window},
+                   "regime_window": args.regime_window, "source": args.source,
+                   "archive_min_time": args.archive_min_time if is_archive else None},
         "meta": {k: v for k, v in meta.items() if k != "used_codes"},
         "result": result,
         "periods": periods,

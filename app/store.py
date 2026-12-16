@@ -56,6 +56,24 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL,
                 payload TEXT NOT NULL
             );
+
+            -- 真实盘中评分留痕：每个交易日每只股票保留当日最后一轮交易时段扫描的
+            -- 异动分 / 技术面分 / 综合分（UPSERT 覆盖），供后续检验线上 score 是否有区分度。
+            CREATE TABLE IF NOT EXISTS scan_archive (
+                date TEXT NOT NULL,
+                code TEXT NOT NULL,
+                name TEXT,
+                updated_at TEXT NOT NULL,
+                price REAL,
+                change_pct REAL,
+                alert REAL,
+                technical REAL,
+                tech_as_of TEXT,
+                composite REAL,
+                level TEXT,
+                PRIMARY KEY (date, code)
+            );
+            CREATE INDEX IF NOT EXISTS idx_scan_archive_date ON scan_archive(date);
             """
         )
 
@@ -143,3 +161,93 @@ def prune(days: int = 7) -> None:
         # explanations 只按 code 保留最新一条，旧的缓存解释会随更新被覆盖，
         # 但长期不再出现的股票会残留；按 updated_at 一并清理，避免只增不减。
         conn.execute("DELETE FROM explanations WHERE updated_at < ?", (cutoff,))
+
+
+def save_scan_archive(date: str, updated_at: str, signals: list[dict[str, Any]]) -> int:
+    """把一轮交易时段扫描的评分按 (交易日, 代码) UPSERT 进 scan_archive，返回写入行数。
+
+    signals 为 engine.update + market_tech.annotate 之后的完整列表：
+    score=真实盘中异动分，technical=技术面快照（可为 None），composite=综合分。
+    同一交易日多轮扫描会覆盖为最后一轮；非交易时段不要调用（调用方判断）。
+    """
+    rows = []
+    for s in signals:
+        code = str(s.get("code") or "").strip()
+        if not code:
+            continue
+        tech = s.get("technical") if isinstance(s.get("technical"), dict) else None
+        rows.append((
+            date,
+            code,
+            s.get("name", ""),
+            updated_at,
+            s.get("price"),
+            s.get("change_pct"),
+            s.get("score"),
+            tech.get("score") if tech else None,
+            tech.get("as_of") if tech else None,
+            s.get("composite"),
+            s.get("composite_level"),
+        ))
+    if not rows:
+        return 0
+    with connect() as conn:
+        conn.executemany(
+            "INSERT INTO scan_archive (date, code, name, updated_at, price, change_pct, alert, technical, tech_as_of, composite, level) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(date, code) DO UPDATE SET "
+            "name=excluded.name, updated_at=excluded.updated_at, price=excluded.price, "
+            "change_pct=excluded.change_pct, alert=excluded.alert, technical=excluded.technical, "
+            "tech_as_of=excluded.tech_as_of, composite=excluded.composite, level=excluded.level",
+            rows,
+        )
+    return len(rows)
+
+
+def load_scan_archive(start: str = "", end: str = "", limit_dates: int = 0) -> list[dict[str, Any]]:
+    """读 scan_archive（按 date, code 排序）。start/end 为 YYYY-MM-DD 闭区间；
+    limit_dates>0 时只取最近 N 个交易日（便于抽样调试）。"""
+    sql = "SELECT * FROM scan_archive"
+    clauses, params = [], []
+    if start:
+        clauses.append("date >= ?")
+        params.append(start)
+    if end:
+        clauses.append("date <= ?")
+        params.append(end)
+    if limit_dates > 0:
+        sql_dates = "SELECT DISTINCT date FROM scan_archive"
+        if clauses:
+            sql_dates += " WHERE " + " AND ".join(clauses)
+        sql_dates += " ORDER BY date DESC LIMIT ?"
+        with connect() as conn:
+            dates = [r["date"] for r in conn.execute(sql_dates, params + [int(limit_dates)]).fetchall()]
+        if not dates:
+            return []
+        sql += " WHERE date IN (%s)" % ",".join("?" * len(dates))
+        params = dates
+    elif clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += " ORDER BY date, code"
+    with connect() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [dict(row) for row in rows]
+
+
+def count_scan_archive(date: str = "") -> int:
+    sql = "SELECT COUNT(*) AS n FROM scan_archive"
+    params: tuple[Any, ...] = ()
+    if date:
+        sql += " WHERE date = ?"
+        params = (date,)
+    with connect() as conn:
+        row = conn.execute(sql, params).fetchone()
+    return int(row["n"]) if row else 0
+
+
+def prune_scan_archive(keep_days: int = 400) -> int:
+    """清理过旧的评分留痕（保留最近 keep_days 个自然日），返回删除行数。"""
+    cutoff = (datetime.now() - timedelta(days=int(keep_days))).strftime("%Y-%m-%d")
+    with connect() as conn:
+        cur = conn.execute("DELETE FROM scan_archive WHERE date < ?", (cutoff,))
+        return int(cur.rowcount or 0)

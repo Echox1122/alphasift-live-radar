@@ -94,6 +94,8 @@ cp config.example.json config.json
 | `kline_autofill_enabled` | false | 后台渐进补候选池日线（默认关闭） |
 | `kline_autofill_batch` | 3 | 每轮补几只 |
 | `kline_autofill_interval_seconds` | 30 | 每轮间隔（最小 5 秒） |
+| `scan_archive_enabled` | true | 交易时段把每轮扫描的异动分/技术分/综合分留痕到 `scan_archive`（每日每只保留最后一轮） |
+| `scan_archive_keep_days` | 400 | 评分留痕保留天数 |
 
 ## 可选 AI 复核
 
@@ -168,6 +170,19 @@ AI 只接收页面给出的结构化行情字段，不读取新闻或公告原�
 | `kline_autofill_enabled` | false | 后台渐进补候选池日线 |
 | `kline_autofill_batch` | 3 | 每轮补几只 |
 | `kline_autofill_interval_seconds` | 30 | 每轮间隔（最小 5 秒） |
+| `scan_archive_enabled` | true | 交易时段是否记录真实盘中评分留痕 |
+| `scan_archive_keep_days` | 400 | 留痕保留天数（每日每只一行，约 5000 行/天） |
+
+### 真实盘中评分留痕（`scan_archive`）
+
+回测检验里的 `composite` 异动侧是日线代理，和线上真实 `alert_score` 不同源。为了以后能用真实分数复检，服务在**交易时段**每轮扫描后把全市场每只股票的 `alert`（真实异动分）、`technical`（候选池技术面分，未覆盖为空 + `tech_as_of` 记录用的是哪天的日线）、`composite`、`level` 按 `(交易日, 代码)` UPSERT 进 `scan_archive`：每个交易日只保留当日最后一轮（接近收盘）的快照，盘后静默扫描不会覆盖；留痕失败只写 `state["archive"]["error"]`，不影响扫描主流程。观察值在 `/api/state` 的 `archive` 字段（`date/rows/updated_at/error`）。
+
+攒够交易日之后，直接用真实盘中分做同样的分层检验（前向收益仍取本地日线，`updated_at` 早于 `--archive-min-time` 的留痕会被剔除，默认 14:30:00）：
+
+```bash
+python tools/score_eval.py --source archive --horizons 1,3,5 --min-codes 10
+# 也可以分段：--split year / --split half / --split regime
+```
 
 ## 研究工具：批量回填 + 评分分层检验
 
@@ -230,7 +245,7 @@ python -m unittest discover -s tests -v
 
 仓库自带 GitHub Actions（`.github/workflows/tests.yml`），每次 push 在 Python 3.10 / 3.12 下自动跑全量测试。
 
-覆盖市场状态与法定节假日识别（2025–2027，经官方通知核验）、代码规范化、异动评分与冷却去重、行情行解析、批次失败上报、数据库清理、前端提示渲染、历史K线清洗与缓存降级（`kline`）、Baostock 会话复用与批量预取（`kline`）、技术指标数值与边界（`indicators`）、图表序列与指标同口径（`chart_series`）、综合评分分档与缺维折算（`scoring`）、扫描内候选池技术面叠加与覆盖统计（`market_tech`）、`/api/indicators` 路由结构/降级/缓存与失效、历史评分序列与实时评分对拍（`score_history`）、前向收益/分档/IC 统计（`score_check`）、回填与检验脚本（`tools/backfill`、`tools/score_eval`）。测试用临时数据库隔离与 mock 数据源，不触碰真实数据、不打网络。
+覆盖市场状态与法定节假日识别（2025–2027，经官方通知核验）、代码规范化、异动评分与冷却去重、行情行解析、批次失败上报、数据库清理、前端提示渲染、历史K线清洗与缓存降级（`kline`）、Baostock 会话复用与批量预取（`kline`）、技术指标数值与边界（`indicators`）、图表序列与指标同口径（`chart_series`）、综合评分分档与缺维折算（`scoring`）、扫描内候选池技术面叠加与覆盖统计（`market_tech`）、`/api/indicators` 路由结构/降级/缓存与失效、历史评分序列与实时评分对拍（`score_history`）、前向收益/分档/IC 统计（`score_check`）、盘中评分留痕的 UPSERT/清理/扫描写库与失败隔离（`scan_archive`）、回填与检验脚本（`tools/backfill`、`tools/score_eval`，含 `--source archive`）。测试用临时数据库隔离与 mock 数据源，不触碰真实数据、不打网络。
 
 ## 交易日历
 

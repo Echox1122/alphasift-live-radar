@@ -37,6 +37,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "kline_autofill_enabled": False,   # 后台渐进补候选池日线（默认关闭）
     "kline_autofill_batch": 3,         # 每轮补几只
     "kline_autofill_interval_seconds": 30,  # 每轮间隔（最小 5 秒）
+    "scan_archive_enabled": True,      # 交易时段把每轮扫描的 异动分/技术分/综合分 归档到 scan_archive
+    "scan_archive_keep_days": 400,     # 评分留痕保留天数（每日每只一行，量很小）
 }
 
 
