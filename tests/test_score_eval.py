@@ -271,29 +271,58 @@ class TestArchiveEval(unittest.TestCase):
         self.assertEqual(meta["source"], "archive")
         self.assertEqual(meta["codes"], 6)
         self.assertEqual(meta["rows"], 6 * len(dates))
-        for col in ("tech", "alert", "composite", "fwd1", "fwd3", "updated_at", "close"):
+        for col in ("tech", "alert", "composite", "fwd1", "fwd3", "updated_at", "close", "price_src"):
             self.assertIn(col, panel.columns)
+        self.assertEqual(meta["price_src"], {"kline": 6 * (len(dates) - 3), "archive": 18})  # 末尾 3 行日线没有未来 3 日
         first = panel[(panel["code"] == "600000") & (panel["date"] == dates[0])].iloc[0]
+        self.assertEqual(first["price_src"], "kline")
         self.assertAlmostEqual(first["fwd1"], (10.1 / 10.0 - 1) * 100, places=6)
         self.assertAlmostEqual(first["fwd3"], (10.3 / 10.0 - 1) * 100, places=6)
         last = panel[(panel["code"] == "600000") & (panel["date"] == dates[-1])].iloc[0]
         self.assertTrue(math.isnan(last["fwd1"]))   # 最后一天没有未来收益
 
-    def test_min_time_filters_and_unknown_dates_skipped(self) -> None:
+    def test_min_time_filters_early_snapshots(self) -> None:
         dates, kline_table, archive = self._fixture(n_days=5)
-        # 一条早盘留痕（应被 14:30 过滤掉），一条日线里不存在的日期（应跳过）
-        early = dict(archive[0], updated_at=dates[0] + " 10:05:00")
-        ghost = dict(archive[1], date="2025-12-31")
-        archive = [early, ghost] + archive[1:]
+        early = dict(archive[0], updated_at=dates[0] + " 10:05:00")   # 早盘留痕
+        archive = [early] + archive[1:]
         with mock.patch.object(score_eval.store, "load_scan_archive", return_value=archive), \
              mock.patch.object(kline, "load_kline", side_effect=fake_loader(kline_table)):
             panel, meta = score_eval.build_archive_panel(horizons=(1,), min_time="14:30:00")
-        self.assertEqual(meta["rows"], 6 * 5 - 1)   # 早盘那条被过滤；幽灵日期在日线里不存在，跳过
+        self.assertEqual(meta["rows"], 6 * 5 - 1)
         self.assertNotIn(dates[0], set(panel[(panel["code"] == "600000")]["date"]))
         with mock.patch.object(score_eval.store, "load_scan_archive", return_value=archive), \
              mock.patch.object(kline, "load_kline", side_effect=fake_loader(kline_table)):
             panel_all, meta_all = score_eval.build_archive_panel(horizons=(1,), min_time="")
-        self.assertEqual(meta_all["rows"], 6 * 5)   # 放开时间过滤后早盘那条回来，幽灵日期仍跳过
+        self.assertEqual(meta_all["rows"], 6 * 5)
+        self.assertIn(dates[0], set(panel_all[(panel_all["code"] == "600000")]["date"]))
+
+    def test_archive_price_fallback_when_no_kline(self) -> None:
+        dates, kline_table, archive = self._fixture(n_days=5)
+        kline_table.pop("600000")          # 本地没有这只的日线 → 只能用留痕 price 序列
+        with mock.patch.object(score_eval.store, "load_scan_archive", return_value=archive), \
+             mock.patch.object(kline, "load_kline", side_effect=fake_loader(kline_table)):
+            panel, meta = score_eval.build_archive_panel(horizons=(1,), min_time="")
+        sub = panel[panel["code"] == "600000"].sort_values("date").reset_index(drop=True)
+        self.assertEqual(len(sub), 5)
+        self.assertEqual(set(sub["price_src"]), {"archive"})
+        self.assertEqual(meta["price_src"], {"kline": 20, "archive": 10})   # 其余 5 只各 4 行 kline + 末行 archive
+        self.assertAlmostEqual(sub.loc[0, "fwd1"], (10.1 / 10.0 - 1) * 100, places=6)
+        self.assertAlmostEqual(sub.loc[3, "fwd1"], (10.4 / 10.3 - 1) * 100, places=6)
+        self.assertTrue(math.isnan(sub.loc[4, "fwd1"]))   # 留痕序列最后一天没有下一日
+        other = panel[(panel["code"] == "600001") & (panel["date"] == dates[0])].iloc[0]
+        self.assertEqual(other["price_src"], "kline")
+
+    def test_partial_kline_falls_back_per_row(self) -> None:
+        dates, kline_table, archive = self._fixture(n_days=4)
+        kline_table["600000"] = kline_table["600000"][:2]   # 日线只到第 2 天
+        with mock.patch.object(score_eval.store, "load_scan_archive", return_value=archive), \
+             mock.patch.object(kline, "load_kline", side_effect=fake_loader(kline_table)):
+            panel, meta = score_eval.build_archive_panel(horizons=(1,), min_time="")
+        sub = panel[panel["code"] == "600000"].sort_values("date").reset_index(drop=True)
+        self.assertEqual(sub["price_src"].tolist(), ["kline", "archive", "archive", "archive"])
+        self.assertEqual(meta["price_src"], {"kline": 16, "archive": 8})   # 600000 后 3 行 + 其余 5 只末行
+        # 第 2 天（kline 最后一天、没有未来 K 线）用留痕价格接续，收益仍按 10.1→10.2 算
+        self.assertAlmostEqual(sub.loc[1, "fwd1"], (10.2 / 10.1 - 1) * 100, places=6)
 
     def test_empty_archive(self) -> None:
         with mock.patch.object(score_eval.store, "load_scan_archive", return_value=[]):
@@ -321,9 +350,11 @@ class TestArchiveEval(unittest.TestCase):
         text = buf.getvalue()
         self.assertIn("盘中综合分", text)
         self.assertIn("盘中异动分", text)
+        self.assertIn("前向收益价格来源", text)
         self.assertEqual(payload["params"]["source"], "archive")
         self.assertEqual(payload["params"]["archive_min_time"], "14:30:00")
         self.assertEqual(payload["meta"]["source"], "archive")
+        self.assertEqual(payload["meta"]["price_src"], {"kline": 6 * 37, "archive": 18})  # 每只末尾 3 行用留痕价格
         cols = {item["col"] for item in payload["result"]["ic"]}
         self.assertEqual(cols, {"composite", "alert", "tech"})
         self.assertIn("composite|h1", payload["result"]["tables"])

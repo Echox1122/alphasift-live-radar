@@ -177,12 +177,23 @@ AI 只接收页面给出的结构化行情字段，不读取新闻或公告原�
 
 回测检验里的 `composite` 异动侧是日线代理，和线上真实 `alert_score` 不同源。为了以后能用真实分数复检，服务在**交易时段**每轮扫描后把全市场每只股票的 `alert`（真实异动分）、`technical`（候选池技术面分，未覆盖为空 + `tech_as_of` 记录用的是哪天的日线）、`composite`、`level` 按 `(交易日, 代码)` UPSERT 进 `scan_archive`：每个交易日只保留当日最后一轮（接近收盘）的快照，盘后静默扫描不会覆盖；留痕失败只写 `state["archive"]["error"]`，不影响扫描主流程。观察值在 `/api/state` 的 `archive` 字段（`date/rows/updated_at/error`）。
 
-攒够交易日之后，直接用真实盘中分做同样的分层检验（前向收益仍取本地日线，`updated_at` 早于 `--archive-min-time` 的留痕会被剔除，默认 14:30:00）：
+攒够交易日之后，直接用真实盘中分做同样的分层检验（`updated_at` 早于 `--archive-min-time` 的留痕会被剔除，默认 14:30:00）：
 
 ```bash
 python tools/score_eval.py --source archive --horizons 1,3,5 --min-codes 10
 # 也可以分段：--split year / --split half / --split regime
 ```
+
+前向收益有两种价格来源（输出 `price_src` 列和"前向收益价格来源"一行标注）：本地日线已回填到该日且之后 h 日齐全的股票用前复权日线（`kline`）；其余（绝大多数股票没有回填日线）自动退回用留痕里每天记录的 `price` 序列近似（`archive`，未复权、按留痕交易日计数）——这样全市场 5500+ 只留痕票都能直接检验，不必先把 5000 多只的 3 年日线全部回填（要更精确再分批回填日线，回填到的票会自动切到 `kline`）。
+
+留痕连续性检查（漏记交易日 / 盘中停更 / 收盘前停跑 / 行数异常）：
+
+```bash
+python tools/archive_check.py                 # 默认检查到最近一个已收盘交易日
+python tools/archive_check.py --min-rows 4000 --strict --json data/logs/archive_check.json
+```
+
+输出每日"行数 / 技术面覆盖 / 最后更新时间 / 状态"与漏记交易日清单；交易时段内默认把今天标为"进行中"（超过 5 分钟未更新会追加"盘中停更"），`--strict` 时有漏记或异常返回非 0，适合每天收盘后跑一次。
 
 ## 研究工具：批量回填 + 评分分层检验
 

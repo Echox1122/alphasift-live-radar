@@ -39,7 +39,7 @@ ARCHIVE_NAMES = {"composite": "盘中综合分", "alert": "盘中异动分(真�
 ARCHIVE_LIMITS = """\
 口径与局限（盘中留痕）：
 1. 分数来自交易时段最后一轮真实扫描（updated_at 晚于 --archive-min-time 才纳入，默认 14:30:00，避免盘中早段分数混入）；
-2. 前向收益用留痕当日的日线收盘为基准、该股自身第 t+h 个交易日收盘为终点，留痕时点距收盘仍有几分钟到半小时的尾盘波动差；
+2. 前向收益：本地日线已回填到该日且之后 h 日齐全的股票用前复权日线（price_src=kline）；否则用留痕里每日记录的 price 序列近似（price_src=archive，未复权、按留痕交易日计数，服务漏跑会缩短实际持有期）；留痕时点距收盘仍有几分钟到半小时的尾盘波动差；
 3. 技术面分只覆盖扫描候选池（异动分前 N 只 + 自选股），未覆盖的股票 composite 退回异动分，archive 里 technical 为空；
 4. 未计交易成本、涨跌停无法成交、流动性冲击，样本天数少时 IC 置信区间很宽；
 5. 以上均为统计描述，不构成策略有效性的结论，更不构成任何买卖建议。"""
@@ -129,17 +129,31 @@ def run(panel: pd.DataFrame, horizons: tuple[int, ...], min_codes: int,
     return {"tables": tables, "ic": ics}
 
 
+def _positive(value: Any) -> float | None:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if v == v and v > 0 else None
+
+
 def build_archive_panel(*, horizons: tuple[int, ...] = (1, 3, 5), start: str = "",
                         min_time: str = "14:30:00", limit_dates: int = 0) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """把 scan_archive（真实盘中评分留痕）拼成检验面板，前向收益由本地日线计算。
+    """把 scan_archive（真实盘中评分留痕）拼成检验面板，并计算前向收益。
 
     min_time：只纳入 updated_at 时间 >= 该值的留痕（默认 14:30:00），保证每只用的是接近收盘的
-    最后一轮分数；留痕当日若在本地日线里没有对应行（例如当天日线还没回填），该行自然跳过。
+    最后一轮分数；价格序列仍用该股票的全部留痕日（不因分数过滤而断档）。
+
+    前向收益两种价格来源（列 price_src 标注）：
+    - kline：本地 daily_kline 已回填到该日且之后 h 日都有收盘 → 用前复权日线（首选，口径与
+      --source kline 一致）；
+    - archive：未回填日线的股票（本地 daily_kline 大多只有 371 只）用留痕里每天记录的 price
+      组成的价格序列近似：未复权、按留痕交易日计数（服务漏跑的日子会缩短实际持有期）——
+      只用来自检"分数有没有区分度"，不能当精确回测收益。
     """
     rows = store.load_scan_archive(start=start, limit_dates=limit_dates)
-    if min_time:
-        rows = [r for r in rows if str(r.get("updated_at") or "")[11:19] >= min_time]
-    empty_meta = {"codes": 0, "rows": 0, "start": None, "end": None, "used_codes": [], "source": "archive"}
+    empty_meta = {"codes": 0, "rows": 0, "start": None, "end": None, "used_codes": [],
+                  "source": "archive", "price_src": {"kline": 0, "archive": 0}}
     if not rows:
         return pd.DataFrame(), empty_meta
     by_code: dict[str, list[dict[str, Any]]] = {}
@@ -147,31 +161,56 @@ def build_archive_panel(*, horizons: tuple[int, ...] = (1, 3, 5), start: str = "
         by_code.setdefault(str(r["code"]), []).append(r)
     frames: list[pd.DataFrame] = []
     used: list[str] = []
+    src_rows = {"kline": 0, "archive": 0}
     for code, items in sorted(by_code.items()):
+        items = sorted(items, key=lambda r: str(r["date"]))
+        # 留痕价格序列（含所有留痕日，不按 min_time 过滤，避免前向收益断档）
+        a_dates: list[str] = []
+        a_price: list[float] = []
+        for r in items:
+            p = _positive(r.get("price"))
+            if p is not None:
+                a_dates.append(str(r["date"]))
+                a_price.append(p)
+        a_pos = {d: i for i, d in enumerate(a_dates)}
         krows = kline.load_kline(code)
-        if not krows:
-            continue
-        dates = [str(k["date"]) for k in krows]
-        pos = {d: i for i, d in enumerate(dates)}
-        closes = pd.to_numeric(pd.Series([k.get("close") for k in krows]), errors="coerce")
+        k_dates = [str(k["date"]) for k in krows]
+        k_pos = {d: i for i, d in enumerate(k_dates)}
+        k_close = pd.to_numeric(pd.Series([k.get("close") for k in krows]), errors="coerce") if krows else pd.Series([], dtype=float)
         recs: list[dict[str, Any]] = []
         for r in items:
             day = str(r["date"])
-            i = pos.get(day)
-            if i is None:
+            if min_time and str(r.get("updated_at") or "")[11:19] < min_time:
                 continue
-            base = float(closes.iloc[i])
-            if not base or base != base:
-                continue
+            use = "archive"
+            ki = k_pos.get(day)
+            if ki is not None and krows:
+                base_k = float(k_close.iloc[ki]) if k_close.iloc[ki] == k_close.iloc[ki] else 0.0
+                if base_k > 0 and all(ki + int(h) < len(k_dates) and float(k_close.iloc[ki + int(h)]) == float(k_close.iloc[ki + int(h)])
+                                      for h in horizons):
+                    use = "kline"
             rec: dict[str, Any] = {
-                "date": day, "code": code, "close": base,
+                "date": day, "code": code,
                 "tech": r.get("technical"), "alert": r.get("alert"), "composite": r.get("composite"),
-                "level": r.get("level"), "updated_at": r.get("updated_at"),
+                "level": r.get("level"), "updated_at": r.get("updated_at"), "price_src": use,
             }
-            for h in horizons:
-                j = i + int(h)
-                end = float(closes.iloc[j]) if j < len(dates) else float("nan")
-                rec[f"fwd{int(h)}"] = (end / base - 1.0) * 100.0 if end == end else float("nan")
+            if use == "kline":
+                assert ki is not None
+                base = float(k_close.iloc[ki])
+                rec["close"] = base
+                for h in horizons:
+                    end = float(k_close.iloc[ki + int(h)])
+                    rec[f"fwd{int(h)}"] = (end / base - 1.0) * 100.0
+            else:
+                ai = a_pos.get(day)
+                if ai is None:
+                    continue          # 既没有可用日线也没有留痕价格
+                base = a_price[ai]
+                rec["close"] = base
+                for h in horizons:
+                    j = ai + int(h)
+                    rec[f"fwd{int(h)}"] = ((a_price[j] / base - 1.0) * 100.0) if j < len(a_dates) else float("nan")
+            src_rows[use] += 1
             recs.append(rec)
         if recs:
             used.append(code)
@@ -186,6 +225,7 @@ def build_archive_panel(*, horizons: tuple[int, ...] = (1, 3, 5), start: str = "
         "start": str(panel["date"].min()) if len(panel) else None,
         "end": str(panel["date"].max()) if len(panel) else None,
         "used_codes": used, "source": "archive", "min_time": min_time,
+        "price_src": src_rows,
     }
     return panel, meta
 
@@ -291,6 +331,9 @@ def print_report(result: dict[str, Any], meta: dict[str, Any], panel: pd.DataFra
     cols = SCORE_COLS if cols is None else list(cols)
     names = names or {"tech": "技术面分", "composite": "综合分(代理异动)", "proxy_alert": "日线代理异动分"}
     print(f"样本：{meta['codes']} 只股票，{meta['rows']} 行（{meta['start']} ~ {meta['end']}）")
+    if meta.get("price_src"):
+        ps = meta["price_src"]
+        print(f"前向收益价格来源：kline(前复权日线)={ps.get('kline', 0)} 行，archive(留痕价格近似)={ps.get('archive', 0)} 行")
     valid = {c: int(panel[c].notna().sum()) for c in cols if c in panel.columns}
     print("有效打分行数：" + "，".join(f"{k}={v}" for k, v in valid.items()))
 
