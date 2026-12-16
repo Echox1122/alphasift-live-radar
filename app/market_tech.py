@@ -73,17 +73,19 @@ def tech_for(code: str) -> dict[str, Any] | None:
     return result
 
 
-def annotate(signals: list[dict[str, Any]], cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+def annotate(signals: list[dict[str, Any]], cfg: dict[str, Any] | None = None,
+             extra_codes: list[str] | None = None) -> dict[str, Any]:
     """就地给 candidates 打上 technical / composite / composite_level，并按综合分重排。
 
+    candidates = 异动分前 scan_tech_top_n 只 + 自选股 + extra_codes（盘中动量信号前 N 只，去重）。
     返回覆盖统计（写入 state["tech_coverage"] 供前端展示）。
     """
     cfg = cfg or {}
     enabled = bool(cfg.get("scan_tech_enabled", True))
     if not signals:
-        return {"enabled": enabled, "total": 0, "candidates": 0, "covered": 0, "note": "本轮无信号"}
+        return {"enabled": enabled, "total": 0, "candidates": 0, "covered": 0, "extra": 0, "note": "本轮无信号"}
     if not enabled:
-        return {"enabled": False, "total": len(signals), "candidates": 0, "covered": 0,
+        return {"enabled": False, "total": len(signals), "candidates": 0, "covered": 0, "extra": 0,
                 "note": "已在配置中关闭（scan_tech_enabled=false），排名仅按异动分"}
 
     top_n = max(1, int(cfg.get("scan_tech_top_n", 60) or 60))
@@ -95,6 +97,17 @@ def annotate(signals: list[dict[str, Any]], cfg: dict[str, Any] | None = None) -
         if s.get("code") in watch and s["code"] not in seen:
             targets.append(s)
             seen.add(s["code"])
+
+    # 动量信号扩容：来自 signals 里的同一条字典引用，后续打分结果会直接反映到动量榜
+    extra_added = 0
+    extra_wanted = [str(c) for c in (extra_codes or [])]
+    if extra_wanted:
+        by_code = {s.get("code"): s for s in signals}
+        for code in extra_wanted:
+            if code and code not in seen and code in by_code:
+                targets.append(by_code[code])
+                seen.add(code)
+                extra_added += 1
 
     covered = 0
     for s in targets:
@@ -125,6 +138,7 @@ def annotate(signals: list[dict[str, Any]], cfg: dict[str, Any] | None = None) -
         "total": len(signals),
         "candidates": len(targets),
         "covered": covered,
+        "extra": extra_added,
         "top_n": top_n,
-        "note": f"候选 {len(targets)} 只中 {covered} 只有日线缓存并计入技术面；未覆盖的按异动分参与排序",
+        "note": f"候选 {len(targets)} 只中 {covered} 只有日线缓存并计入技术面（含动量信号扩容 {extra_added} 只）；未覆盖的按异动分参与排序",
     }

@@ -30,5 +30,9 @@
   "kline_autofill_batch": 3,
   "kline_autofill_interval_seconds": 30,
   "scan_archive_enabled": true,
-  "scan_archive_keep_days": 400
+  "scan_archive_keep_days": 400,
+  "momentum_enabled": true,
+  "momentum_min_score": 55.0,
+  "momentum_top_n": 30,
+  "momentum_candidate_n": 15
 }

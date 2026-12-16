@@ -75,6 +75,52 @@ def now_text() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+BREADTH_BUCKETS = (
+    ("≥7%", 7.0, None),
+    ("3~7%", 3.0, 7.0),
+    ("0~3%", 0.0, 3.0),
+    ("-3~0%", -3.0, 0.0),
+    ("-7~-3%", -7.0, -3.0),
+    ("≤-7%", None, -7.0),
+)
+
+
+def _breadth(signals: list[dict[str, Any]]) -> dict[str, Any]:
+    """市场宽度：上涨/下跌家数、平均涨跌、7 档涨跌分布（前端实时柱状图用）。"""
+    counts = [0] * len(BREADTH_BUCKETS)
+    up = down = flat = 0
+    total_chg = 0.0
+    for s in signals:
+        try:
+            chg = float(s.get("change_pct") or 0.0)
+        except (TypeError, ValueError):
+            chg = 0.0
+        total_chg += chg
+        if chg > 0:
+            up += 1
+        elif chg < 0:
+            down += 1
+        else:
+            flat += 1
+        for i, (_label, lo, hi) in enumerate(BREADTH_BUCKETS):
+            if (lo is None or chg >= lo) and (hi is None or chg < hi):
+                counts[i] += 1
+                break
+    n = len(signals)
+    return {
+        "total": n,
+        "up": up,
+        "down": down,
+        "flat": flat,
+        "up_ratio": round(up * 100.0 / n, 1) if n else 0.0,
+        "avg_change": round(total_chg / n, 2) if n else 0.0,
+        "buckets": [
+            {"label": label, "n": counts[i], "pct": round(counts[i] * 100.0 / n, 1) if n else 0.0}
+            for i, (label, _lo, _hi) in enumerate(BREADTH_BUCKETS)
+        ],
+    }
+
+
 def load_universe_if_needed(force: bool = False) -> None:
     global universe, universe_map, last_universe_load
     with lock:
@@ -133,12 +179,20 @@ def scan_once(force: bool = False) -> None:
             trading=trading_now,
             ts=ts,
         )
+        # 盘中动量信号：给全部信号挂上 momentum，命中者取前 momentum_candidate_n 只送入技术面候选池
+        try:
+            from . import momentum
+            mom = momentum.evaluate(signals, cfg)
+        except Exception as exc:  # noqa: BLE001
+            mom = {"enabled": False, "top": [], "hits": 0, "candidates": [], "error": str(exc)}
         # 候选池叠加技术面分并重排（只读本地 K 线缓存，零网络等待；失败不影响主流程）
         try:
             from . import market_tech  # 延迟导入（依赖 pandas 计算指标）
-            tech_coverage = market_tech.annotate(signals, cfg)
+            tech_coverage = market_tech.annotate(signals, cfg, extra_codes=mom.get("candidates") or [])
         except Exception as exc:  # noqa: BLE001
             tech_coverage = {"enabled": False, "error": str(exc), "note": "技术面叠加不可用，排名仅按异动分"}
+        momentum_list = mom.get("top") or []
+        breadth = _breadth(signals)
         store.save_snapshot(ts, quotes)
         for alert in alerts:
             store.save_alert(alert)
@@ -161,6 +215,31 @@ def scan_once(force: bool = False) -> None:
         with lock:
             latest_quotes = quotes
             latest_signals = signals
+            top_signals = signals[: int(cfg.get("top_signals", 30))]
+            watch_rows = [
+                next((s for s in signals if s["code"] == code), {"code": code, "name": universe_snapshot.get(code, {}).get("name", "")})
+                for code in cfg.get("watchlist", [])
+            ]
+            # 分时迷你图数据：只给榜单/动量/自选股带最近 30 轮价格，避免 state 过大
+            spark_codes = list(dict.fromkeys(
+                [s.get("code") for s in top_signals]
+                + [s.get("code") for s in momentum_list]
+                + [s.get("code") for s in watch_rows]
+            ))
+            spark_fn = getattr(engine, "spark_map", None)
+            try:
+                spark = spark_fn([c for c in spark_codes if c]) if callable(spark_fn) else {}
+            except Exception:  # noqa: BLE001
+                spark = {}
+            momentum_meta = {
+                "enabled": bool(mom.get("enabled")),
+                "hits": int(mom.get("hits") or 0),
+                "shown": len(momentum_list),
+                "candidates": len(mom.get("candidates") or []),
+                "extra_in_pool": int(tech_coverage.get("extra") or 0) if isinstance(tech_coverage, dict) else 0,
+                "min_score": mom.get("min_score"),
+                "error": mom.get("error"),
+            }
             state.update(
                 {
                     "status": "运行中",
@@ -172,11 +251,12 @@ def scan_once(force: bool = False) -> None:
                     "partial_failures": 0,
                     "tech_coverage": tech_coverage,
                     "archive": archive_state,
-                    "top_signals": signals[: int(cfg.get("top_signals", 30))],
-                    "watchlist": [
-                        next((s for s in signals if s["code"] == code), {"code": code, "name": universe_snapshot.get(code, {}).get("name", "")})
-                        for code in cfg.get("watchlist", [])
-                    ],
+                    "breadth": breadth,
+                    "momentum": momentum_list,
+                    "momentum_meta": momentum_meta,
+                    "spark": spark,
+                    "top_signals": top_signals,
+                    "watchlist": watch_rows,
                     "alerts": store.recent_alerts(100),
                     "ai_configured": bool(load_env().get("OPENAI_API_KEY")),
                 }

@@ -15,6 +15,8 @@ A股全市场盘中异动雷达：免费公开行情、分钟级扫描、SQLite 
 - 可选查单只股票的日线技术指标（MA/EMA/MACD/RSI/KDJ/BOLL/量比），需安装 pandas 与 akshare/baostock
 - 综合评分：盘中异动分（0.6）+ 技术面五维分（0.4）合成 0–100 的强弱描述，附分项依据
 - 扫描结果按综合分重排：候选池（异动分前 N 只 + 自选股）自动叠加日线技术面分，缺缓存则按异动分排序并明示覆盖率
+- 盘中动量信号：按本轮涨速、当日涨幅、日内位置、量比、成交额与形态确认打 0–100 动量分，命中者展示在动量榜，其中前 `momentum_candidate_n` 只额外进入技术面候选池（不因不在异动榜前列而丢掉技术面/综合分）
+- 实时可视化界面：深色/浅色主题切换（记忆偏好）、市场宽度涨跌分布柱状图、盘中动量信号榜（日内位置条）、异动榜/动量榜分时迷你图、运行概览（市场宽度/评分留痕/动量命中/技术面覆盖）、点击"指标"直接跳转个股技术分析
 - 可选接入 OpenAI 兼容模型，对异动做结构化解释和风险复核
 - 未配置 AI Key 时自动使用本地规则解释
 
@@ -96,6 +98,10 @@ cp config.example.json config.json
 | `kline_autofill_interval_seconds` | 30 | 每轮间隔（最小 5 秒） |
 | `scan_archive_enabled` | true | 交易时段把每轮扫描的异动分/技术分/综合分留痕到 `scan_archive`（每日每只保留最后一轮） |
 | `scan_archive_keep_days` | 400 | 评分留痕保留天数 |
+| `momentum_enabled` | true | 是否启用盘中动量信号监测 |
+| `momentum_min_score` | 55.0 | 动量命中阈值（0–100；同时要求本轮上涨、当日上涨） |
+| `momentum_top_n` | 30 | 动量信号榜最多展示多少只 |
+| `momentum_candidate_n` | 15 | 动量榜前 N 只额外进入技术面候选池 |
 
 ## 可选 AI 复核
 
@@ -195,6 +201,27 @@ python tools/archive_check.py --min-rows 4000 --strict --json data/logs/archive_
 
 输出每日"行数 / 技术面覆盖 / 最后更新时间 / 状态"与漏记交易日清单；交易时段内默认把今天标为"进行中"（超过 5 分钟未更新会追加"盘中停更"），`--strict` 时有漏记或异常返回非 0，适合每天收盘后跑一次。
 
+## 盘中动量信号（进入技术面候选池）与实时可视化
+
+动量监测（`app/momentum.py`）在每轮扫描后执行，只用到当前快照与本轮变化，不含未来数据，也不预测后续走势：
+
+- 口径（0–100 分）：本轮涨速 `poll_change_pct`（+1.5% 封顶 25 分） + 当日涨幅 `change_pct`（+6% 封顶 20 分） + 日内位置 `pos=(price-low)/(high-low)`（0~20 分，一字板按 0.5 计 10 分） + 量比 `volume_ratio`（5 倍封顶 20 分） + 成交额 `amount_wan`（3000 万封顶 5 分） + 形态确认（本轮上涨 & 当日上涨 & 贴近日内高点 ≥0.8，加 10 分）；分档 强 ≥70 / 中 ≥55 / 弱；
+- 命中条件：`score >= momentum_min_score` 且本轮上涨、当日上涨；命中按动量分降序取前 `momentum_top_n` 只写入 `state["momentum"]`；
+- 进入候选池：前 `momentum_candidate_n` 只的代码作为 `extra_codes` 传给 `market_tech.annotate`，与"异动分前 `scan_tech_top_n` 只 + 自选股"一起打技术面分、综合分并参与统一重排；`state["momentum_meta"]` 给出 `hits / shown / candidates / extra_in_pool / min_score / error`；
+- 降级：动量模块异常时只记录 `momentum_meta.error`，扫描与留痕照常进行；关掉 `momentum_enabled` 时回到原逻辑。
+
+界面（`app/index.html`，参考 [ZhuLinsen/alphasift](https://github.com/ZhuLinsen/alphasift) 的深色工作台风格重做，零前端依赖）：
+
+- 顶部 sticky 状态栏：市场状态、服务状态（脉冲点）、AI 配置、红涨绿跌、深色/浅色主题切换（`localStorage` 记忆 `radar-theme`，默认深色）；
+- KPI 行：股票池、本次行情（含部分批次失败提示）、上涨占比、平均涨跌、动量命中、扫描耗时、最近扫描、当前异动；
+- 市场宽度：6 档涨跌分布柱状图（≥7% / 3~7% / 0~3% / -3~0% / -7%~-3% / ≤-7%）+ 上涨/下跌/平盘/样本数，数据来自 `state["breadth"]`；
+- 运行概览：评分留痕 `state["archive"]`、动量监测 `momentum_meta`、技术面覆盖 `tech_coverage`（含"含动量信号扩容 N 只"）；
+- 盘中动量信号榜：现价、当日/本轮涨跌、日内位置条、量比、动量分、技术面、综合分、依据、分时迷你图（`state["spark"]`，最近 30 轮价格）与"指标"快捷跳转；
+- 全市场异动榜：新增分时迷你图列，同时命中动量的标的带"动量"标签；
+- 扫描设置新增动量阈值 / 动量榜数量 / 动量入池数量，保存即时生效。
+
+> 动量分与榜单只是盘中状态描述，不构成买卖建议，不提供买卖点、目标价或收益承诺。
+
 ## 研究工具：批量回填 + 评分分层检验
 
 评分体系（异动 0.6 / 技术面 0.4、五维分档阈值）目前都是规则设定的，这两个脚本用来检验"它到底有没有区分度"。
@@ -256,7 +283,7 @@ python -m unittest discover -s tests -v
 
 仓库自带 GitHub Actions（`.github/workflows/tests.yml`），每次 push 在 Python 3.10 / 3.12 下自动跑全量测试。
 
-覆盖市场状态与法定节假日识别（2025–2027，经官方通知核验）、代码规范化、异动评分与冷却去重、行情行解析、批次失败上报、数据库清理、前端提示渲染、历史K线清洗与缓存降级（`kline`）、Baostock 会话复用与批量预取（`kline`）、技术指标数值与边界（`indicators`）、图表序列与指标同口径（`chart_series`）、综合评分分档与缺维折算（`scoring`）、扫描内候选池技术面叠加与覆盖统计（`market_tech`）、`/api/indicators` 路由结构/降级/缓存与失效、历史评分序列与实时评分对拍（`score_history`）、前向收益/分档/IC 统计（`score_check`）、盘中评分留痕的 UPSERT/清理/扫描写库与失败隔离（`scan_archive`）、回填与检验脚本（`tools/backfill`、`tools/score_eval`，含 `--source archive`）。测试用临时数据库隔离与 mock 数据源，不触碰真实数据、不打网络。
+覆盖市场状态与法定节假日识别（2025–2027，经官方通知核验）、代码规范化、异动评分与冷却去重、行情行解析、批次失败上报、数据库清理、前端提示渲染、历史K线清洗与缓存降级（`kline`）、Baostock 会话复用与批量预取（`kline`）、技术指标数值与边界（`indicators`）、图表序列与指标同口径（`chart_series`）、综合评分分档与缺维折算（`scoring`）、扫描内候选池技术面叠加与覆盖统计（`market_tech`）、`/api/indicators` 路由结构/降级/缓存与失效、历史评分序列与实时评分对拍（`score_history`）、前向收益/分档/IC 统计（`score_check`）、盘中评分留痕的 UPSERT/清理/扫描写库与失败隔离（`scan_archive`）、盘中动量信号评分与候选池扩容（`momentum`、`market_tech` 的 `extra_codes`、`scan_once` 的 `breadth/momentum/momentum_meta/spark` 与动量异常降级）、前端主题/宽度/动量榜/迷你图静态检查（`test_ui`）、回填与检验脚本（`tools/backfill`、`tools/score_eval`，含 `--source archive`）。测试用临时数据库隔离与 mock 数据源，不触碰真实数据、不打网络。
 
 ## 交易日历
 
@@ -271,7 +298,7 @@ python -m unittest discover -s tests -v
 
 ## 本次研究范围
 
-- 覆盖：A股全市场、盘中分钟级快照、结构化异动识别、页面展示、AI解释接口、单只股票日线技术指标与综合评分（可选增强）、扫描候选池技术面叠加与综合分重排、历史日线回填与评分分层检验（研究工具）
+- 覆盖：A股全市场、盘中分钟级快照、结构化异动识别、盘中动量信号监测与候选池扩容、深色/浅色实时可视化页面、AI解释接口、单只股票日线技术指标与综合评分（可选增强）、扫描候选池技术面叠加与综合分重排、历史日线回填与评分分层检验（研究工具）
 - 未覆盖：逐笔行情、完整回测框架（交易成本/滑点/涨跌停与停牌成交约束）、样本外切分与多重检验校正、组合权重、实盘执行；`tools/score_eval.py` 只做统计描述（分档均值/胜率/Rank IC），不是策略回测
 - 数据局限：免费公开接口存在延迟、限频、字段口径变化风险（如 akshare 接口更名已做兼容）
 - 复检建议：若要把它升级为“量化策略”，必须补齐标的池、频率、资金规模、回测区间与成本、杠杆/做空约束，并进行样本外检验、参数敏感性、多重检验校正和容量评估

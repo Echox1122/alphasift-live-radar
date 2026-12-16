@@ -44,5 +44,37 @@ class TestUiScanTech(unittest.TestCase):
         self.assertIn('colspan="13"', self.html)  # 表头列数与占位行一致
 
 
+class TestUiMomentumAndVisuals(unittest.TestCase):
+    """界面优化：深色/浅色主题、市场宽度柱状图、盘中动量信号榜、分时迷你图。"""
+
+    def setUp(self) -> None:
+        self.html = INDEX.read_text(encoding="utf-8")
+
+    def test_momentum_section(self) -> None:
+        self.assertIn('id="momentumRows"', self.html)
+        self.assertIn("d.momentum", self.html)
+        self.assertIn("d.momentum_meta", self.html)
+        self.assertIn("d.spark", self.html)
+        self.assertIn("sparkSVG", self.html)
+        self.assertIn("posBar", self.html)
+        self.assertIn("pickCode", self.html)
+
+    def test_breadth_section(self) -> None:
+        self.assertIn('id="breadthBars"', self.html)
+        self.assertIn("d.breadth", self.html)
+        self.assertIn("renderBreadth", self.html)
+
+    def test_theme_toggle(self) -> None:
+        self.assertIn('id="themeToggle"', self.html)
+        self.assertIn('data-theme="dark"', self.html)
+        self.assertIn("radar-theme", self.html)
+
+    def test_momentum_config_inputs(self) -> None:
+        for el in ('id="momMinScore"', 'id="momTopN"', 'id="momCandN"'):
+            self.assertIn(el, self.html)
+        for key in ("momentum_min_score", "momentum_top_n", "momentum_candidate_n"):
+            self.assertIn(key, self.html)
+
+
 if __name__ == "__main__":
     unittest.main()

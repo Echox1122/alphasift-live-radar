@@ -14,6 +14,18 @@ class SignalEngine:
         self.history.clear()
         self.cooldown.clear()
 
+    def spark_map(self, codes: list[str], n: int = 30) -> dict[str, list[float]]:
+        """取若干股票最近 n 轮扫描的价格序列（分时迷你图用，空则不带该键）。"""
+        out: dict[str, list[float]] = {}
+        for code in codes:
+            item = self.history.get(code)
+            if not item:
+                continue
+            prices = list(item.get("prices") or [])[-n:]
+            if prices:
+                out[code] = [round(float(p), 2) for p in prices]
+        return out
+
     def _item(self, code: str) -> dict[str, Any]:
         if code not in self.history:
             self.history[code] = {

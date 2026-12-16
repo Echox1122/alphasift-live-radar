@@ -39,6 +39,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "kline_autofill_interval_seconds": 30,  # 每轮间隔（最小 5 秒）
     "scan_archive_enabled": True,      # 交易时段把每轮扫描的 异动分/技术分/综合分 归档到 scan_archive
     "scan_archive_keep_days": 400,     # 评分留痕保留天数（每日每只一行，量很小）
+    "momentum_enabled": True,          # 盘中动量信号监测（涨速+日内位置+量能，命中者进入候选池）
+    "momentum_min_score": 55.0,        # 动量分达到该值且本轮/当日均上涨才算信号
+    "momentum_top_n": 30,              # 动量信号榜最多展示几只
+    "momentum_candidate_n": 15,        # 动量信号前 N 只额外进入技术面候选池
 }
 
 

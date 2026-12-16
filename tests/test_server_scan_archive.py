@@ -18,12 +18,13 @@ def _quotes() -> dict[str, dict]:
     }
 
 
-def _annotate(signals, cfg=None):
+def _annotate(signals, cfg=None, extra_codes=None):
     for s in signals:
         s["technical"] = {"score": 72.0, "level": "偏强", "as_of": "2026-12-15", "bars": 120}
         s["composite"] = 52.0
         s["composite_level"] = "中性"
-    return {"enabled": True, "total": len(signals), "candidates": len(signals), "covered": len(signals)}
+    return {"enabled": True, "total": len(signals), "candidates": len(signals),
+            "covered": len(signals), "extra": len(extra_codes or [])}
 
 
 class TestScanArchive(unittest.TestCase):
@@ -107,6 +108,59 @@ class TestScanArchive(unittest.TestCase):
         self.assertEqual(snap["partial_failures"], 0)  # 也不冒充行情批次失败
         self.assertEqual(snap["archive"]["rows"], 0)
         self.assertEqual(snap["archive"]["error"], "db locked")
+
+    def test_state_contains_breadth_momentum_and_spark(self) -> None:
+        calls = self._run(trading=True)
+        st = calls["state"]
+        b = st["breadth"]
+        self.assertEqual(b["total"], 2)
+        self.assertEqual(b["up"] + b["down"] + b["flat"], 2)
+        self.assertEqual(len(b["buckets"]), 6)
+        self.assertAlmostEqual(sum(x["pct"] for x in b["buckets"]), 100.0, delta=0.5)
+        self.assertIn("momentum", st)
+        self.assertIsInstance(st["momentum"], list)
+        meta = st["momentum_meta"]
+        for key in ("enabled", "hits", "shown", "candidates", "extra_in_pool", "min_score", "error"):
+            self.assertIn(key, meta)
+        self.assertTrue(meta["enabled"])
+        # 首轮扫描 poll_change_pct 未建立基线：不会误报动量命中
+        self.assertEqual(meta["hits"], 0)
+        self.assertEqual(st["momentum"], [])
+        self.assertEqual(meta["extra_in_pool"], 0)
+        # 分时迷你图：榜单里的代码都有价格轨迹（首轮 1 个点也可返回）
+        self.assertIn("spark", st)
+        self.assertIsInstance(st["spark"], dict)
+
+    def test_momentum_failure_degrades_gracefully(self) -> None:
+        from app import momentum
+
+        cfg = dict(server.config)
+        cfg.update({"scan_outside_hours": True})
+        with mock.patch.dict(server.config, cfg, clear=False), \
+             mock.patch.dict(server.state, {}, clear=True), \
+             mock.patch.object(server, "is_trading", return_value=True), \
+             mock.patch.object(server, "market_status", return_value="交易中"), \
+             mock.patch.object(server, "load_universe_if_needed"), \
+             mock.patch.object(server, "universe", [{"code": "600519"}]), \
+             mock.patch.object(server, "universe_map", {"600519": {"name": "贵州茅台"}}), \
+             mock.patch.object(server, "fetch_all", return_value=({"600519": _quotes()["600519"]}, 0.1)), \
+             mock.patch.object(server, "engine", SignalEngine()), \
+             mock.patch.object(server, "last_prune", time.time()), \
+             mock.patch.object(momentum, "evaluate", side_effect=RuntimeError("boom")), \
+             mock.patch.object(market_tech, "annotate", side_effect=_annotate) as m_ann, \
+             mock.patch.object(store, "save_snapshot"), \
+             mock.patch.object(store, "save_alert"), \
+             mock.patch.object(store, "recent_alerts", return_value=[]), \
+             mock.patch.object(store, "save_scan_archive", return_value=1), \
+             mock.patch.object(server, "load_env", return_value={}):
+            server.scan_once()
+            snap = dict(server.state)
+        self.assertEqual(snap["status"], "运行中")
+        self.assertFalse(snap["momentum_meta"]["enabled"])
+        self.assertEqual(snap["momentum_meta"]["error"], "boom")
+        self.assertEqual(snap["momentum"], [])
+        # 动量模块失败时仍调用技术面叠加，只是没有扩容代码
+        self.assertEqual(m_ann.call_args.kwargs.get("extra_codes"), [])
 
 
 if __name__ == "__main__":

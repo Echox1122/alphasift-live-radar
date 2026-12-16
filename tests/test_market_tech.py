@@ -170,6 +170,38 @@ class TestAnnotate(unittest.TestCase):
         for key in ("enabled", "total", "candidates", "covered", "note"):
             self.assertIn(key, cov)
 
+    def test_extra_codes_expand_candidate_pool(self) -> None:
+        """动量信号前 N 只（extra_codes）要能进候选池并拿到技术面/综合分。"""
+        sigs = [mk_signal("600519", 80.0), mk_signal("000002", 70.0),
+                mk_signal("000003", 60.0), mk_signal("000004", 50.0)]
+        cfg = {"scan_tech_enabled": True, "scan_tech_top_n": 1, "watchlist": []}
+        with mock.patch.object(market_tech, "tech_for", side_effect=self._snap) as getter:
+            cov = market_tech.annotate(sigs, cfg, extra_codes=["600519", "000003", "000004", "999999", "000003"])
+        # 候选 = 前 1 只(600519) + 扩容 000003、000004；600519/000003 重复不计数，999999 不在 signals 中忽略
+        self.assertEqual(cov["candidates"], 3)
+        self.assertEqual(cov["extra"], 2)
+        self.assertEqual(getter.call_count, 3)
+        self.assertIn("含动量信号扩容 2 只", cov["note"])
+        by_code = {s["code"]: s for s in sigs}
+        for code in ("000003", "000004", "600519"):
+            self.assertIn("technical", by_code[code])
+            self.assertIn("composite", by_code[code])
+        # 只有 000004 在 _snap 里有技术面分：0.6*50 + 0.4*90 = 66.0
+        self.assertAlmostEqual(by_code["000004"]["composite"], 66.0, places=1)
+        # 000002 未进候选池（不在 top、不在 watch、也没被扩容），仍按异动分给综合分
+        self.assertIsNone(by_code["000002"]["technical"])
+        self.assertEqual(by_code["000002"]["composite"], 70.0)
+
+    def test_extra_codes_default_empty(self) -> None:
+        sigs = [mk_signal("600519", 80.0)]
+        with mock.patch.object(market_tech, "tech_for", return_value=SNAP_90):
+            cov = market_tech.annotate(sigs, {"scan_tech_top_n": 5})
+        self.assertEqual(cov["extra"], 0)
+        self.assertIn("扩容 0 只", cov["note"])
+        # 空信号 / 关闭分支也带 extra 字段
+        self.assertEqual(market_tech.annotate([], {})["extra"], 0)
+        self.assertEqual(market_tech.annotate(sigs, {"scan_tech_enabled": False})["extra"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
